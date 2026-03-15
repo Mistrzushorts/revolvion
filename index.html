@@ -1,0 +1,2938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Revolvion</title>
+<script>
+// ============================================================
+// DECIMAL.JS - standalone big number library (no CDN needed)
+// Supports: e308+, e^e^e tower notation, all ops used by game
+// ============================================================
+(function(global) {
+'use strict';
+
+// Representation: { m: mantissa (1 <= m < 10 or 0), e: exponent }
+// Value = m * 10^e   for normal numbers
+// For very large: we store log10 of the number in .e, .m=1 means "pure tower"
+
+const EXP_LIMIT = 1e300;
+const MAX_SAFE = Number.MAX_VALUE;
+
+function Decimal(v) {
+  if (v instanceof Decimal) { this.m = v.m; this.e = v.e; return; }
+  if (typeof v === 'string') { return _fromStr(this, v); }
+  if (typeof v === 'number') { return _fromNum(this, v); }
+  this.m = 0; this.e = 0;
+}
+
+function _fromNum(d, n) {
+  if (!isFinite(n)) { d.m = n > 0 ? Infinity : n < 0 ? -Infinity : NaN; d.e = 0; return d; }
+  if (n === 0) { d.m = 0; d.e = 0; return d; }
+  const sign = n < 0 ? -1 : 1;
+  n = Math.abs(n);
+  let e = Math.floor(Math.log10(n));
+  // Clamp floating point error
+  if (!isFinite(e)) e = 0;
+  let m = n / Math.pow(10, e);
+  // fix floating point drift
+  if (m >= 10) { m /= 10; e++; }
+  if (m < 1 && m !== 0) { m *= 10; e--; }
+  d.m = sign * m; d.e = e; return d;
+}
+
+function _fromStr(d, s) {
+  s = s.trim();
+  if (s === 'NaN') { d.m = NaN; d.e = 0; return d; }
+  if (s === 'Infinity' || s === '+Infinity') { d.m = Infinity; d.e = 0; return d; }
+  if (s === '-Infinity') { d.m = -Infinity; d.e = 0; return d; }
+  // Handle "eX" format (pure exponent)
+  if (/^-?e/.test(s)) {
+    const neg = s[0] === '-';
+    const e = parseFloat(s.replace(/^-?e/, ''));
+    d.m = neg ? -1 : 1; d.e = e; return d;
+  }
+  // Standard: parse as float, then normalise
+  const n = parseFloat(s);
+  if (isNaN(n)) { d.m = NaN; d.e = 0; return d; }
+  return _fromNum(d, n);
+}
+
+function D(v) { return new Decimal(v); }
+
+Decimal.prototype.isNaN = function() { return isNaN(this.m); };
+Decimal.prototype.isFinite = function() { return isFinite(this.m); };
+
+Decimal.prototype.toNumber = function() {
+  if (!isFinite(this.m)) return this.m;
+  if (this.e > 308) return this.m > 0 ? Infinity : -Infinity;
+  if (this.e < -324) return 0;
+  return this.m * Math.pow(10, this.e);
+};
+
+Decimal.prototype.toString = function() {
+  if (!isFinite(this.m)) return String(this.m);
+  if (this.m === 0) return '0';
+  // Store as "mantissa e exponent" that parseFloat can recover for small numbers
+  // For save/load we output full precision
+  if (Math.abs(this.e) < 308) {
+    return (this.m * Math.pow(10, this.e)).toString();
+  }
+  // Large: store as "me+E" string
+  return this.m + 'e' + this.e;
+};
+
+Decimal.prototype.toFixed = function(dp) {
+  const n = this.toNumber();
+  if (isFinite(n)) return n.toFixed(dp);
+  return String(n);
+};
+
+Decimal.prototype.toExponential = function(dp) {
+  if (!isFinite(this.m)) return String(this.m);
+  const absM = Math.abs(this.m);
+  const mStr = absM.toFixed(dp);
+  const sign = this.m < 0 ? '-' : '';
+  return sign + mStr + 'e+' + this.e;
+};
+
+// Normalise: ensure 1 <= |m| < 10
+function norm(d) {
+  if (!isFinite(d.m) || d.m === 0) return d;
+  const sign = d.m < 0 ? -1 : 1;
+  let m = Math.abs(d.m);
+  if (m >= 10) {
+    const steps = Math.floor(Math.log10(m));
+    d.e += steps; m /= Math.pow(10, steps);
+  } else if (m < 1) {
+    const steps = Math.ceil(-Math.log10(m));
+    d.e -= steps; m *= Math.pow(10, steps);
+  }
+  if (m >= 10) { m /= 10; d.e++; }
+  if (m < 1) { m *= 10; d.e--; }
+  d.m = sign * m;
+  return d;
+}
+
+Decimal.prototype.log10 = function() {
+  if (this.m <= 0) return D(-Infinity);
+  return D(Math.log10(this.m) + this.e);
+};
+
+Decimal.prototype.abs = function() {
+  const r = D(this); r.m = Math.abs(r.m); return r;
+};
+
+Decimal.prototype.neg = function() {
+  const r = D(this); r.m = -r.m; return r;
+};
+
+// Compare: returns -1, 0, 1
+function cmp(a, b) {
+  a = D(a); b = D(b);
+  const sa = Math.sign(a.m), sb = Math.sign(b.m);
+  if (sa !== sb) return sa > sb ? 1 : -1;
+  if (sa === 0) return 0;
+  if (a.e !== b.e) {
+    const gt = a.e > b.e;
+    return sa > 0 ? (gt ? 1 : -1) : (gt ? -1 : 1);
+  }
+  if (a.m === b.m) return 0;
+  return a.m > b.m ? 1 : -1;
+}
+
+Decimal.prototype.lt  = function(b) { return cmp(this, b) < 0; };
+Decimal.prototype.lte = function(b) { return cmp(this, b) <= 0; };
+Decimal.prototype.gt  = function(b) { return cmp(this, b) > 0; };
+Decimal.prototype.gte = function(b) { return cmp(this, b) >= 0; };
+Decimal.prototype.eq  = function(b) { return cmp(this, b) === 0; };
+
+Decimal.prototype.add = function(b) {
+  b = D(b);
+  if (!isFinite(this.m) || !isFinite(b.m)) return D(this.toNumber() + b.toNumber());
+  if (this.m === 0) return D(b);
+  if (b.m === 0) return D(this);
+  const de = this.e - b.e;
+  if (de > 17) return D(this);
+  if (de < -17) return D(b);
+  const r = new Decimal(0);
+  r.m = this.m * Math.pow(10, de) + b.m;
+  r.e = b.e;
+  return norm(r);
+};
+
+Decimal.prototype.sub = function(b) { return this.add(D(b).neg()); };
+
+Decimal.prototype.mul = function(b) {
+  b = D(b);
+  if (!isFinite(this.m) || !isFinite(b.m)) return D(this.toNumber() * b.toNumber());
+  if (this.m === 0 || b.m === 0) return D(0);
+  const r = new Decimal(0);
+  r.m = this.m * b.m;
+  r.e = this.e + b.e;
+  return norm(r);
+};
+
+Decimal.prototype.div = function(b) {
+  b = D(b);
+  if (b.m === 0) return D(this.m >= 0 ? Infinity : -Infinity);
+  if (this.m === 0) return D(0);
+  const r = new Decimal(0);
+  r.m = this.m / b.m;
+  r.e = this.e - b.e;
+  return norm(r);
+};
+
+Decimal.prototype.pow = function(exp) {
+  if (exp instanceof Decimal) {
+    // Only handle numeric exponent for game's needs
+    exp = exp.toNumber();
+  }
+  if (!isFinite(exp)) return D(exp > 0 ? Infinity : 0);
+  if (exp === 0) return D(1);
+  if (exp === 1) return D(this);
+  if (this.m === 0) return D(0);
+
+  // Use logarithms: x^n = 10^(n * log10(x))
+  const log = Math.log10(Math.abs(this.m)) + this.e;
+  const newLog = exp * log;
+
+  if (!isFinite(newLog)) return D(newLog > 0 ? Infinity : 0);
+
+  // Handle very large exponents
+  if (newLog > 308) {
+    // Result is astronomically large but representable as Decimal
+    const e = Math.floor(newLog);
+    const m = Math.pow(10, newLog - e);
+    const r = new Decimal(0);
+    r.m = (this.m < 0 && exp % 2 !== 0) ? -m : m;
+    r.e = e;
+    return r;
+  }
+
+  const result = Math.pow(10, newLog);
+  const r = new Decimal(0);
+  r.m = (this.m < 0 && Number.isInteger(exp) && exp % 2 !== 0) ? -Math.pow(10, newLog - Math.floor(newLog)) : Math.pow(10, newLog - Math.floor(newLog));
+  r.e = Math.floor(newLog);
+  return norm(r);
+};
+
+Decimal.pow = function(base, exp) { return D(base).pow(exp); };
+Decimal.max = function(a, b) { return cmp(D(a), D(b)) >= 0 ? D(a) : D(b); };
+Decimal.min = function(a, b) { return cmp(D(a), D(b)) <= 0 ? D(a) : D(b); };
+
+// Expose
+global.Decimal = Decimal;
+})(window);
+</script>
+<style>
+/* fonts removed - using system fonts for offline play */
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: #0a0a12;
+  color: #e8e8ff;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background-image:
+    radial-gradient(ellipse at 20% 50%, rgba(80,0,180,0.08) 0%, transparent 60%),
+    radial-gradient(ellipse at 80% 20%, rgba(0,80,180,0.08) 0%, transparent 60%),
+    radial-gradient(ellipse at 60% 80%, rgba(180,0,80,0.05) 0%, transparent 50%);
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* TOP BAR */
+#top-bar {
+  background: linear-gradient(90deg, #0d0d1a, #111122, #0d0d1a);
+  border-bottom: 1px solid #334;
+  box-shadow: 0 2px 12px rgba(80,60,200,0.2);
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 38px;
+  min-height: 38px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+/* mult-bar wyśrodkowany na desktopie, scrollowalny na mobile */
+#mult-bar {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  gap: 0;
+  white-space: nowrap;
+  max-width: 100%;
+}
+#mult-bar::-webkit-scrollbar { display: none; }
+
+
+
+.mult-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  white-space: nowrap;
+}
+
+.mult-val {
+  font-size: 0.9em;
+  font-weight: 700;
+  font-family: 'Courier New', monospace;
+  filter: brightness(1.3);
+  text-shadow: 0 0 6px currentColor;
+}
+
+.prestige-mult-val {
+  font-size: 0.9em;
+  font-weight: 700;
+  font-family: 'Courier New', monospace;
+  color: #cc88ff;
+  text-shadow: 0 0 8px rgba(180,100,255,0.9), 0 0 16px rgba(140,60,255,0.5);
+  filter: brightness(1.2);
+}
+
+.mult-sep {
+  color: #888;
+  font-size: 0.8em;
+  margin: 0 4px;
+}
+
+/* MAIN WRAPPER */
+#main-wrapper {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+}
+
+/* GAME AREA */
+#game-area {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* PANELS */
+.panel {
+  display: none;
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px;
+}
+.panel.active { display: flex; flex-direction: column; }
+#panel-main.active { flex-direction: row !important; }
+
+/* MAIN PANEL */
+#panel-main {
+  flex-direction: row;
+  gap: 0;
+  padding: 0;
+}
+
+#left-upgrades {
+  width: 210px;
+  flex-shrink: 0;
+  overflow-y: auto;
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: linear-gradient(180deg, #0d0d18 0%, #0f0f1e 100%);
+  border-right: 1px solid #223;
+  box-shadow: inset -4px 0 12px rgba(0,0,0,0.3);
+}
+
+.upgrade-card {
+  border-radius: 6px;
+  padding: 0;
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+}
+
+.upgrade-top {
+  padding: 5px 8px;
+  font-size: 0.78em;
+  font-weight: 600;
+  color: #fff;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.upgrade-badge {
+  background: linear-gradient(135deg, #44ff88, #00ccff);
+  color: #000;
+  font-size: 0.7em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-weight: 700;
+  box-shadow: 0 0 6px rgba(0,255,150,0.6);
+  animation: badge-pulse 1s ease-in-out infinite;
+}
+@keyframes badge-pulse {
+  0%,100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+
+.upgrade-bottom {
+  padding: 3px 8px 6px;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.upgrade-btn {
+  flex: 1;
+  background: rgba(80,80,200,0.25);
+  border: 1px solid rgba(100,100,255,0.3);
+  color: #aabbff;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: 'Courier New', monospace;
+  font-size: 0.78em;
+  transition: all 0.15s;
+  position: relative;
+  z-index: 10;
+}
+.upgrade-btn:hover { background: rgba(100,100,255,0.45); color: #fff; box-shadow: 0 0 8px rgba(100,120,255,0.5); }
+.upgrade-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.upgrade-btn.ascend-btn {
+  background: rgba(255,215,0,0.3);
+  color: #ffd700;
+  border: 1px solid #ffd700;
+}
+.upgrade-btn.ascend-btn:hover { background: rgba(255,215,0,0.5); }
+
+/* CENTER GAME AREA */
+#center-game {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  position: relative;
+  padding-top: 16px;
+}
+
+#score-display {
+  font-size: clamp(1.8em, 4vw, 3.5em);
+  font-weight: 700;
+  font-family: 'Courier New', monospace;
+  color: #fff;
+  text-shadow: 0 0 10px rgba(160,120,255,0.9), 0 0 30px rgba(120,80,255,0.5), 0 0 60px rgba(80,40,200,0.3);
+  z-index: 5;
+  position: relative;
+  text-align: center;
+  letter-spacing: 1px;
+}
+
+#rev-info {
+  position: relative;
+  text-align: center;
+  z-index: 5;
+  margin-bottom: 6px;
+}
+
+#rev-info .rev-score {
+  font-size: 1.1em;
+  font-family: 'Courier New', monospace;
+  color: #ccddff;
+  text-shadow: 0 0 8px rgba(100,150,255,0.7);
+}
+
+#rev-info .rev-score sup {
+  font-size: 0.65em;
+  color: #aaa;
+}
+
+#rev-info .rev-label {
+  font-size: 0.9em;
+  color: #88aaff;
+  font-family: 'Courier New', monospace;
+  text-shadow: 0 0 8px rgba(100,150,255,0.6);
+}
+
+#wheel-canvas {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+/* PRESTIGE BUTTON */
+#prestige-btn-area {
+  position: relative;
+  z-index: 5;
+  text-align: center;
+  margin-top: 8px;
+}
+
+#prestige-btn {
+  background: linear-gradient(135deg, #ff00cc, #7700ff, #0088ff);
+  border: 1px solid rgba(255,100,255,0.5);
+  color: #fff;
+  padding: 10px 24px;
+  font-size: 1em;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  font-weight: 700;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: transform 0.15s, box-shadow 0.15s;
+  box-shadow: 0 0 20px rgba(200,0,255,0.6), 0 0 40px rgba(100,0,200,0.3);
+  letter-spacing: 1px;
+  text-shadow: 0 0 8px rgba(255,200,255,0.8);
+  animation: prestige-pulse 2s ease-in-out infinite;
+}
+@keyframes prestige-pulse {
+  0%, 100% { box-shadow: 0 0 20px rgba(200,0,255,0.6), 0 0 40px rgba(100,0,200,0.3); }
+  50% { box-shadow: 0 0 30px rgba(200,0,255,0.9), 0 0 60px rgba(100,0,255,0.5); }
+}
+#prestige-btn:hover { transform: scale(1.05); box-shadow: 0 0 40px rgba(220,0,255,1), 0 0 80px rgba(120,0,255,0.6); }
+#prestige-btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+/* RIGHT NAV */
+#right-nav {
+  width: 175px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, #0d0d18 0%, #0f0f1e 100%);
+  border-left: 1px solid #223;
+  box-shadow: inset 4px 0 12px rgba(0,0,0,0.3);
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 3px;
+}
+
+#nav-logo {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0;
+}
+
+#nav-logo canvas {
+  border-radius: 50%;
+}
+
+.nav-btn {
+  background: rgba(30,30,60,0.8);
+  border: 1px solid #334;
+  color: #99aacc;
+  padding: 8px;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  font-size: 0.95em;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background 0.1s, color 0.1s;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nav-btn:hover { background: rgba(60,60,120,0.8); color: #fff; box-shadow: 0 0 6px rgba(100,120,255,0.3); }
+.nav-btn.active { background: rgba(60,40,150,0.9); color: #ccddff; border-color: #446; box-shadow: 0 0 8px rgba(80,60,200,0.4); }
+
+.nav-icon {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.1em;
+}
+
+/* BOTTOM BAR */
+@keyframes progress-shimmer {
+  0%   { background-position: -200% center; }
+  100% { background-position: 200% center; }
+}
+@keyframes progress-glow-pulse {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.7; }
+}
+@keyframes progress-edge-glow {
+  0%, 100% { box-shadow: 0 0 8px rgba(80,180,255,0.7), 0 0 20px rgba(40,100,255,0.3); }
+  50%       { box-shadow: 0 0 14px rgba(120,220,255,1.0), 0 0 35px rgba(60,140,255,0.5); }
+}
+
+#bottom-bar {
+  height: 28px;
+  background: linear-gradient(90deg, #06060f, #0a0a1a, #06060f);
+  border-top: 1px solid rgba(80,100,200,0.35);
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  font-size: 0.75em;
+  font-family: 'Courier New', monospace;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 -2px 12px rgba(40,60,180,0.2);
+}
+
+#progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    rgba(60,0,180,0.55) 0%,
+    rgba(0,100,255,0.65) 30%,
+    rgba(0,220,255,0.75) 55%,
+    rgba(0,255,180,0.65) 75%,
+    rgba(0,200,255,0.55) 100%
+  );
+  background-size: 200% 100%;
+  animation: progress-shimmer 3s linear infinite, progress-edge-glow 2s ease-in-out infinite;
+  transition: width 0.6s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  pointer-events: none;
+}
+
+#progress-fill::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 3px;
+  height: 100%;
+  background: rgba(180,240,255,0.95);
+  box-shadow: 0 0 8px rgba(140,220,255,1), 0 0 16px rgba(100,200,255,0.8);
+  border-radius: 0 2px 2px 0;
+}
+
+#progress-text {
+  position: relative;
+  z-index: 1;
+  color: #ddeeff;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-shadow:
+    0 0 6px rgba(100,180,255,0.9),
+    0 0 14px rgba(60,140,255,0.6),
+    0 0 28px rgba(40,100,200,0.3);
+  animation: progress-glow-pulse 2.5s ease-in-out infinite;
+}
+
+
+/* ACHIEVEMENTS PANEL */
+#panel-achievements {
+  padding: 15px;
+}
+
+.panel-title {
+  text-align: center;
+  font-size: 2em;
+  font-weight: 700;
+  margin-bottom: 8px;
+  color: #fff;
+  text-shadow: 0 0 20px rgba(120,140,255,0.6), 0 0 40px rgba(80,100,200,0.3);
+  letter-spacing: 2px;
+}
+
+.panel-subtitle {
+  text-align: center;
+  color: #99aacc;
+  margin-bottom: 4px;
+  font-size: 1em;
+  text-shadow: 0 0 8px rgba(100,130,200,0.4);
+}
+
+#ach-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.ach-tile {
+  background: #2a2a2a;
+  border: 1px solid #444;
+  border-radius: 4px;
+  padding: 5px;
+  font-size: 0.7em;
+  text-align: center;
+  color: #999;
+  cursor: default;
+  transition: transform 0.1s;
+  min-height: 60px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.ach-tile.unlocked {
+  background: #1a3a1a;
+  border-color: #44aa44;
+  color: #88ff88;
+}
+
+.ach-tile.special {
+  background: #1a2a3a;
+  border-color: #4488aa;
+  color: #88ccff;
+}
+
+.ach-tile {
+  position: relative;
+}
+.ach-tile:hover {
+  transform: scale(1.05);
+  z-index: 100;
+}
+.ach-tile .ach-tooltip {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: #1a1a2e;
+  border: 1px solid #556;
+  color: #ddd;
+  font-size: 0.75em;
+  padding: 5px 8px;
+  border-radius: 4px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 9999;
+  min-width: 140px;
+  max-width: 220px;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.4;
+}
+.ach-tile:hover .ach-tooltip {
+  display: block;
+}
+
+.ach-num {
+  color: #666;
+  font-size: 0.85em;
+}
+
+/* STATISTICS */
+#panel-statistics {
+  padding: 15px;
+}
+
+.stat-box {
+  background: linear-gradient(135deg, rgba(20,20,40,0.95), rgba(12,12,25,0.95));
+  border: 1px solid rgba(80,80,180,0.25);
+  border-radius: 10px;
+  padding: 16px 20px;
+  display: inline-block;
+  min-width: 260px;
+  margin-top: 10px;
+  box-shadow: 0 0 20px rgba(40,40,120,0.2), inset 0 1px 0 rgba(255,255,255,0.04);
+}
+
+.stat-box h3 {
+  font-size: 1.1em;
+  font-weight: 700;
+  margin-bottom: 10px;
+  color: #aabbff;
+  text-align: center;
+  text-shadow: 0 0 10px rgba(120,150,255,0.5);
+  letter-spacing: 1px;
+}
+
+.stat-row {
+  font-size: 0.9em;
+  color: #99aacc;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+}
+.stat-row:last-child { border-bottom: none; }
+
+/* OPTIONS */
+#panel-options {
+  padding: 20px;
+  align-items: center;
+  gap: 15px;
+}
+
+.opt-section {
+  background: #1e1e1e;
+  border: 1px solid #333;
+  border-radius: 6px;
+  padding: 15px 20px;
+  width: 100%;
+  max-width: 700px;
+}
+
+.opt-label {
+  font-size: 1.1em;
+  font-weight: 600;
+  color: #aaa;
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+#vol-slider {
+  width: 100%;
+  height: 20px;
+  -webkit-appearance: none;
+  background: linear-gradient(to right, #44ff44 0%, #44ff44 30%, #555 30%, #555 100%);
+  border-radius: 10px;
+  outline: none;
+}
+#vol-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 22px; height: 22px;
+  background: #22cc22;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.opt-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin: 8px 0;
+}
+
+.opt-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.opt-checkbox {
+  width: 20px; height: 20px;
+  border: 2px solid #666;
+  background: #222;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85em;
+  color: #44ff44;
+}
+
+.btn-green { background: #44cc44; color: #000; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 700; font-family: 'Segoe UI', Arial, sans-serif; font-size: 1em; }
+.btn-cyan { background: #22cccc; color: #000; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 700; font-family: 'Segoe UI', Arial, sans-serif; font-size: 1em; }
+.btn-magenta { background: #cc22cc; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 700; font-family: 'Segoe UI', Arial, sans-serif; font-size: 1em; }
+
+#save-text {
+  width: 100%;
+  max-width: 700px;
+  min-height: 100px;
+  background: #111;
+  border: 1px solid #444;
+  color: #aaa;
+  padding: 8px;
+  font-family: monospace;
+  font-size: 0.75em;
+  resize: vertical;
+  border-radius: 4px;
+}
+
+/* HELP */
+#panel-help {
+  padding: 15px;
+  align-items: center;
+}
+
+.help-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.help-tab {
+  background: rgba(25,25,50,0.9);
+  border: 1px solid rgba(80,80,160,0.3);
+  color: #778899;
+  padding: 8px 20px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  font-weight: 600;
+  transition: all 0.15s;
+}
+.help-tab:hover { color: #aabbdd; border-color: rgba(100,120,200,0.5); }
+.help-tab.active {
+  background: rgba(60,60,140,0.6);
+  color: #ccddf0;
+  border-color: rgba(100,120,220,0.6);
+  box-shadow: 0 0 10px rgba(80,100,200,0.3);
+}
+
+.help-content {
+  background: linear-gradient(135deg, rgba(18,18,36,0.97), rgba(12,12,24,0.97));
+  border: 1px solid rgba(80,80,180,0.2);
+  border-radius: 10px;
+  padding: 24px 28px;
+  max-width: 700px;
+  width: 100%;
+  line-height: 1.7;
+  font-size: 0.95em;
+  color: #aabbcc;
+  text-align: center;
+  box-shadow: 0 0 20px rgba(30,30,100,0.2);
+}
+
+.help-content h2 {
+  font-size: 1.5em;
+  margin-bottom: 14px;
+  color: #cce;
+  text-shadow: 0 0 15px rgba(120,140,255,0.5);
+  letter-spacing: 1px;
+}
+
+.help-content p {
+  margin-bottom: 12px;
+  font-size: 0.95em;
+  color: #99aacc;
+}
+
+.help-content strong {
+  color: #aaccff;
+  text-shadow: 0 0 6px rgba(100,160,255,0.4);
+}
+
+/* TIME FLUX */
+#panel-timeflux {
+  padding: 20px;
+  align-items: center;
+  gap: 15px;
+}
+
+.tf-info {
+  color: #44ff44;
+  font-size: 1.1em;
+  font-weight: 700;
+  text-align: center;
+}
+
+.tf-progress-container {
+  width: 100%;
+  max-width: 700px;
+  height: 25px;
+  background: #222;
+  border: 1px solid #444;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+#tf-progress-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #44aaff, #88ffff);
+  transition: width 0.5s;
+}
+
+.tf-controls {
+  display: flex;
+  gap: 15px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.speed-btn {
+  padding: 7px 18px;
+  border: none;
+  border-radius: 5px;
+  cursor: pointer;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 1em;
+}
+.speed-btn.s1 { background: #44aa44; color: #fff; }
+.speed-btn.s2 { background: #cc4444; color: #fff; }
+.speed-btn.s3 { background: #cc4444; color: #fff; }
+.speed-btn.active { box-shadow: 0 0 8px rgba(255,255,100,0.7); border: 1px solid #ffff44; }
+
+.tf-spend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#tf-minutes-input {
+  width: 70px;
+  padding: 6px;
+  background: #222;
+  border: 1px solid #555;
+  color: #fff;
+  border-radius: 4px;
+  font-family: 'Courier New', monospace;
+  text-align: center;
+}
+
+.btn-yellow { background: #ccaa00; color: #fff; border: none; padding: 7px 14px; border-radius: 5px; cursor: pointer; font-family: 'Segoe UI', Arial, sans-serif; font-weight: 700; }
+
+.tf-upgrades {
+  display: flex;
+  gap: 15px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.tf-upgrade-btn {
+  background: #2a3a2a;
+  border: 1px solid #556655;
+  border-radius: 6px;
+  padding: 12px 16px;
+  text-align: center;
+  cursor: pointer;
+  min-width: 200px;
+  transition: background 0.1s;
+  color: #bbd;
+  font-family: 'Segoe UI', Arial, sans-serif;
+}
+.tf-upgrade-btn:hover { background: #3a4a3a; }
+.tf-upgrade-btn h4 { font-size: 1em; margin-bottom: 4px; color: #ddd; }
+.tf-upgrade-btn .tf-detail { font-size: 0.8em; color: #aaa; margin: 2px 0; }
+
+.tf-ad-btn {
+  background: #22cc22;
+  border: none;
+  color: #fff;
+  padding: 12px 24px;
+  font-size: 1.05em;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  font-weight: 700;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+.tf-ad-btn:hover { background: #33ff33; }
+
+/* CREDITS */
+#panel-credits {
+  padding: 20px;
+  align-items: center;
+  justify-content: center;
+  gap: 15px;
+}
+
+.credits-logo {
+  text-align: center;
+  font-size: 3.5em;
+  font-weight: 700;
+  background: linear-gradient(135deg, #ff3333, #ff8800, #ffee00, #00ff88, #00ffff, #4488ff, #aa44ff, #ff44ff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  letter-spacing: 4px;
+  text-shadow: none;
+  filter: drop-shadow(0 0 20px rgba(100,150,255,0.4));
+}
+
+.credits-box {
+  background: linear-gradient(135deg, rgba(20,20,40,0.95), rgba(15,15,30,0.95));
+  border: 1px solid rgba(100,100,200,0.3);
+  border-radius: 12px;
+  padding: 24px 32px;
+  max-width: 480px;
+  width: 100%;
+  box-shadow: 0 0 30px rgba(60,60,180,0.15), inset 0 1px 0 rgba(255,255,255,0.05);
+}
+
+.credits-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  gap: 20px;
+}
+
+.credits-main {
+  padding: 12px 0 14px;
+}
+
+.credits-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(100,100,255,0.3), transparent);
+  margin: 4px 0 8px;
+}
+
+.credits-label {
+  color: #778;
+  font-size: 0.85em;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.credits-value {
+  color: #aabbdd;
+  font-size: 0.9em;
+  text-align: right;
+}
+
+.credits-name {
+  font-size: 1.4em;
+  font-weight: 700;
+  background: linear-gradient(90deg, #aa88ff, #66aaff, #88ffcc);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  filter: drop-shadow(0 0 8px rgba(120,160,255,0.5));
+}
+
+/* Help hotkeys */
+.help-hotkeys {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px auto;
+  max-width: 420px;
+}
+
+.help-hotkey-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 6px;
+  padding: 8px 14px;
+}
+
+.help-hotkey-row span {
+  color: #bbc;
+  font-size: 0.9em;
+}
+
+kbd {
+  display: inline-block;
+  background: linear-gradient(180deg, #2a2a4a, #1a1a30);
+  border: 1px solid #446;
+  border-bottom: 3px solid #334;
+  border-radius: 5px;
+  padding: 3px 10px;
+  font-family: 'Courier New', monospace;
+  font-size: 0.9em;
+  font-weight: 700;
+  color: #aaccff;
+  min-width: 32px;
+  text-align: center;
+  box-shadow: 0 0 6px rgba(80,100,200,0.3);
+  flex-shrink: 0;
+}
+
+/* Ascension info panel */
+.asc-info {
+  background: #2a1a1a;
+  border: 1px solid #aa4444;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 0.73em;
+  color: #ffaaaa;
+  line-height: 1.5;
+  min-width: 110px;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: #111; }
+::-webkit-scrollbar-thumb { background: #444; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #666; }
+
+/* ============================================================
+   HAMBURGER — ukryty na desktopie, widoczny na mobile
+   ============================================================ */
+/* Hamburger bar — ukryty na desktopie */
+#mobile-nav-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  height: 38px;
+  flex-shrink: 0;
+  background: linear-gradient(90deg, #090914, #0d0d1e, #090914);
+  border-bottom: 1px solid #223;
+}
+
+#mobile-nav-bar-title {
+  font-size: 0.85em;
+  font-weight: 700;
+  letter-spacing: 3px;
+  background: linear-gradient(90deg, #aa88ff, #66aaff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+#hamburger-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(50,40,120,0.9);
+  border: 1px solid #558;
+  border-radius: 8px;
+  color: #ccddf0;
+  font-size: 0.9em;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 7px 14px;
+  touch-action: manipulation;
+  letter-spacing: 0.5px;
+}
+
+/* ============================================================
+   MOBILE NAV DRAWER (overlay + szuflada z prawej)
+   ============================================================ */
+#mobile-nav-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.6);
+  z-index: 999;
+}
+#mobile-nav-overlay.open { display: block; }
+
+#mobile-nav-drawer {
+  position: fixed;
+  top: 0; right: -260px;
+  width: 240px; height: 100%;
+  background: linear-gradient(180deg, #0d0d1e, #0a0a16);
+  border-left: 1px solid #334;
+  box-shadow: -4px 0 20px rgba(0,0,20,0.7);
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  padding: 0 6px 12px;
+  gap: 4px;
+  transition: right 0.25s cubic-bezier(0.4,0,0.2,1);
+}
+#mobile-nav-drawer.open { right: 0; }
+
+#mobile-nav-header {
+  display: flex; align-items: center; gap: 10px;
+  padding: 12px 4px; border-bottom: 1px solid #223; margin-bottom: 6px;
+}
+#mobile-nav-header span {
+  flex: 1; font-weight: 700; font-size: 1.05em; letter-spacing: 2px;
+  background: linear-gradient(90deg, #aa88ff, #66aaff);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
+}
+#mobile-nav-close {
+  background: none; border: none; color: #778; font-size: 1.2em; cursor: pointer; padding: 2px 8px;
+}
+.mobile-nav-btn {
+  background: rgba(30,30,60,0.8); border: 1px solid #334; color: #99aacc;
+  padding: 12px 14px; font-family: 'Segoe UI', Arial, sans-serif; font-size: 1em;
+  font-weight: 600; cursor: pointer; border-radius: 6px; text-align: left;
+  transition: background 0.1s; touch-action: manipulation;
+}
+.mobile-nav-btn:active,
+.mobile-nav-btn.active {
+  background: rgba(60,40,150,0.9); color: #ccddff; border-color: #446;
+}
+
+/* ============================================================
+   MOBILE BOTTOM PANEL — ukryty na desktopie
+   ============================================================ */
+#mobile-bottom-panel {
+  display: none;
+}
+#mobile-action-bar {
+  display: flex;
+  flex-direction: row;
+  gap: 6px;
+  padding: 6px 8px;
+  background: rgba(8,8,20,0.98);
+  border-top: 1px solid #223;
+  flex-shrink: 0;
+}
+.mob-action-btn {
+  flex: 1; padding: 9px 4px; border-radius: 7px; font-size: 0.82em;
+  font-weight: 700; cursor: pointer; font-family: 'Segoe UI', Arial, sans-serif;
+  touch-action: manipulation; transition: filter 0.1s;
+}
+.mob-action-btn:active { filter: brightness(1.3); }
+.mob-action-btn         { background: rgba(40,40,110,0.9); color: #aabbff; border: 1px solid #446; }
+.mob-action-btn.mob-max { background: rgba(70,20,150,0.9); color: #ccaaff; border: 1px solid #64f; }
+.mob-action-btn.mob-asc { background: rgba(110,60,0,0.9);  color: #ffcc66; border: 1px solid #a84; }
+
+/* Przewijany poziomo pasek ulepszeń */
+#mobile-upgrades-scroll {
+  display: flex;
+  flex-direction: row;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: #446 #111;
+}
+#mobile-upgrades-scroll .upgrade-card {
+  min-width: 140px;
+  max-width: 145px;
+  flex-shrink: 0;
+}
+
+/* ============================================================
+   RESPONSIVE: <= 600px
+   ============================================================ */
+@media (max-width: 600px) {
+  /* Mobile nav bar widoczny, desktop nav schowany */
+  #mobile-nav-bar { display: flex; }
+  #right-nav { display: none; }
+
+  /* Top bar — scrollowalny dotykiem, hamburger po prawej */
+  #top-bar {
+    height: 36px; min-height: 36px; padding: 0 4px;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x;
+  }
+  #mult-bar {
+    justify-content: flex-start;
+    min-width: max-content;
+    flex-shrink: 0;
+    overflow: visible;
+  }
+  .mult-val { font-size: 0.72em; }
+  .mult-sep { margin: 0 2px; font-size: 0.7em; }
+  .prestige-mult-val { font-size: 0.72em; }
+
+  /* panel-main: tylko center-game, bez lewej kolumny */
+  #panel-main { flex-direction: row !important; }
+  #left-upgrades { display: none !important; }
+
+  /* center-game zajmuje całą szerokość */
+  #center-game {
+    flex: 1; min-height: 0; padding-top: 6px;
+    justify-content: flex-start;
+  }
+  #score-display { font-size: 1.5em; }
+
+  /* Mobile bottom panel widoczny */
+  #mobile-bottom-panel {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    background: #080810;
+    border-top: 1px solid #223;
+    max-height: 45vh;
+  }
+
+  /* Bottom bar */
+  #bottom-bar { font-size: 0.62em; height: 22px; }
+  #prestige-info { font-size: 0.7em; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- TOP BAR (multipliers) -->
+  <div id="top-bar">
+    <div id="mult-bar"></div>
+  </div>
+  <!-- MOBILE NAV BAR (pod mnożnikami, tylko na telefonie) -->
+  <div id="mobile-nav-bar">
+    <span id="mobile-nav-bar-title">REVOLVION</span>
+    <button id="hamburger-btn" onclick="toggleMobileNav()" aria-label="Menu">☰ Menu</button>
+  </div>
+
+  <!-- MOBILE NAV OVERLAY -->
+  <div id="mobile-nav-overlay" onclick="closeMobileNav()"></div>
+  <div id="mobile-nav-drawer">
+    <div id="mobile-nav-header">
+      <canvas id="logo-canvas-mobile" width="36" height="36"></canvas>
+      <span>REVOLVION</span>
+      <button onclick="closeMobileNav()" id="mobile-nav-close">✕</button>
+    </div>
+    <button class="mobile-nav-btn active" onclick="switchTab('main',this);closeMobileNav()">🎮 Main</button>
+    <button class="mobile-nav-btn" onclick="switchTab('achievements',this);closeMobileNav()">⭐ Achievements</button>
+    <button class="mobile-nav-btn" onclick="switchTab('statistics',this);closeMobileNav()">📊 Statistics</button>
+    <button class="mobile-nav-btn" onclick="switchTab('options',this);closeMobileNav()">⚙️ Options</button>
+    <button class="mobile-nav-btn" onclick="switchTab('help',this);closeMobileNav()">❓ Help</button>
+    <button class="mobile-nav-btn" onclick="switchTab('timeflux',this);closeMobileNav()">⏳ Time Flux</button>
+    <button class="mobile-nav-btn" onclick="switchTab('credits',this);closeMobileNav()">📝 Credits</button>
+  </div>
+
+  <!-- MAIN WRAPPER -->
+  <div id="main-wrapper">
+    <!-- GAME AREA -->
+    <div id="game-area">
+
+      <!-- MAIN PANEL -->
+      <div id="panel-main" class="panel active">
+        <!-- LEFT: upgrades panel (desktop) -->
+        <div id="left-upgrades"></div>
+        <!-- CENTER: main game area -->
+        <div id="center-game">
+          <div id="score-display">0</div>
+          <div id="rev-info">
+            <div class="rev-score" id="rev-score-display"></div>
+            <div class="rev-label" id="rev-label-display"></div>
+          </div>
+          <canvas id="wheel-canvas"></canvas>
+          <div id="prestige-btn-area" style="display:none;margin-top:10px;">
+            <button id="prestige-btn">⚡ PRESTIGE ⚡</button>
+          </div>
+        </div>
+      </div>
+      <!-- MOBILE BOTTOM BAR: action buttons + horizontal upgrades -->
+      <div id="mobile-bottom-panel">
+        <div id="mobile-action-bar">
+          <button class="mob-action-btn" id="mob-buy-btn">🛒 Buy</button>
+          <button class="mob-action-btn mob-max" id="mob-max-btn">⚡ Max</button>
+          <button class="mob-action-btn mob-asc" id="mob-asc-btn">🔺 Ascend</button>
+        </div>
+        <div id="mobile-upgrades-scroll"></div>
+      </div>
+
+      <!-- ACHIEVEMENTS PANEL -->
+      <div id="panel-achievements" class="panel">
+        <div class="panel-title">Achievements</div>
+        <div class="panel-subtitle" id="ach-count-text">You have 0 achievements!</div>
+        <div class="panel-subtitle" id="ach-bonus-text">They give x1.00 mult to mult gain.</div>
+        <div id="ach-grid"></div>
+      </div>
+
+      <!-- STATISTICS PANEL -->
+      <div id="panel-statistics" class="panel">
+        <div class="panel-title">Statistics</div>
+        <div class="stat-box">
+          <h3>General</h3>
+          <div class="stat-row" id="stat-playtime">Playtime: 0:00</div>
+          <div class="stat-row" id="stat-totaltime">Total time: 0:00</div>
+          <div class="stat-row" id="stat-achievements">Achievements: 0</div>
+          <div class="stat-row" id="stat-ascpower">Ascension Power: 1</div>
+          <div class="stat-row" id="stat-prestige">Prestige Count: 0</div>
+          <div class="stat-row" id="stat-laps">Total Laps: 0</div>
+          <div class="stat-row" id="stat-exponent">Prestige Exponent: 1.000</div>
+          <div class="stat-row" id="stat-pmult">Prestige Mult: 1.000</div>
+        </div>
+      </div>
+
+      <!-- OPTIONS PANEL -->
+      <div id="panel-options" class="panel">
+        <div class="panel-title">Options Tab</div>
+        <div class="opt-section">
+          <div class="opt-label">Music Volume</div>
+          <input type="range" id="vol-slider" min="0" max="100" value="30">
+        </div>
+        <div class="opt-section">
+          <div class="opt-row">
+            <span style="color:#cc88ff">One Click To Prestige? :</span>
+            <div class="opt-checkbox" id="ocp-checkbox">✓</div>
+          </div>
+          <div class="opt-row" style="margin-top:8px">
+            <span style="color:#cc88ff">Play Infinity Animation</span>
+            <div class="opt-checkbox" id="inf-anim-check">✓</div>
+            <span style="color:#cc88ff" style="margin-left:15px">Play Eternity Animation</span>
+            <div class="opt-checkbox" id="et-anim-check">✓</div>
+          </div>
+        </div>
+        <div class="opt-section">
+          <div class="opt-row">
+            <button class="btn-green" onclick="importSave()">Import</button>
+            <button class="btn-cyan" onclick="exportSave()">Export</button>
+            <button class="btn-magenta" id="manual-save-btn" onclick="manualSave()">Manual Save</button>
+            <button class="btn-magenta" style="background:#aa2222" onclick="hardReset()">Hard Reset</button>
+          </div>
+          <textarea id="save-text" placeholder="Enter save text..."></textarea>
+        </div>
+      </div>
+
+      <!-- HELP PANEL -->
+      <div id="panel-help" class="panel">
+        <div class="panel-title">Help Panel</div>
+        <div class="help-tabs">
+          <button class="help-tab active" onclick="showHelpTab(this,'help-general')">General</button>
+          <button class="help-tab" onclick="showHelpTab(this,'help-timeflux')">Time Flux</button>
+          <button class="help-tab" onclick="showHelpTab(this,'help-achievements')">Achievements</button>
+        </div>
+        <div id="help-general" class="help-content">
+          <h2>Welcome to Revolvion!</h2>
+          <p>When a circle makes a lap it gives some amount to your score/coins and increases that circle's multiplier by 0.01x (or more after ascension). Your score per revolution is: <strong>(product of all multipliers × prestige mult)^exponent</strong></p>
+          <p>Buying upgrades on the left will increase circle speed (laps/sec). Each upgrade level increases speed by the listed amount.</p>
+          <div class="help-hotkeys">
+            <div class="help-hotkey-row"><kbd>B</kbd><span>Kup jedno ulepszenie dla każdego koła (na które stać)</span></div>
+            <div class="help-hotkey-row"><kbd>M</kbd><span>Kup maksymalnie ile się da dla wszystkich kół</span></div>
+            <div class="help-hotkey-row"><kbd>A</kbd><span>Ascenduj wszystkie koła na maksymalnym poziomie</span></div>
+          </div>
+          <p>When a wheel reaches max level (100 by default), an <strong>Ascend</strong> button appears. Ascending resets it to level 5, multiplies that wheel's mult gain by x10, and increases the level cap by 10.</p>
+          <p>At 1,000,000 score you can <strong>Prestige</strong> (minimum 1,337,000 to actually do it). This resets your progress but gives you a permanent prestige multiplier and increases your exponent!</p>
+        </div>
+        <div id="help-timeflux" class="help-content" style="display:none">
+          <h2>Time Flux</h2>
+          <p>While offline, you accumulate <strong>Time Flux</strong> — up to 1 hour by default (6 minutes gained per real hour offline).</p>
+          <p>You can spend Time Flux minutes to fast-forward the game. You can also change game speed (x1, x2, x3) to run faster in real time.</p>
+          <p>Upgrades in the Time Flux tab let you increase your TF capacity or gain rate.</p>
+        </div>
+        <div id="help-achievements" class="help-content" style="display:none">
+          <h2>Achievements</h2>
+          <p>Achievements unlock by reaching milestones in the game. Each achievement gives x1.01 multiplier to all mult gains.</p>
+          <p>Hover over achievement tiles to see what condition unlocks them.</p>
+        </div>
+      </div>
+
+      <!-- TIME FLUX PANEL -->
+      <div id="panel-timeflux" class="panel">
+        <div class="panel-title">Time Flux Tab</div>
+        <div class="tf-info" id="tf-gain-text">You are gaining 6 minutes of Time Flux per hour offline</div>
+        <div class="tf-info" id="tf-amount-text">Time Flux: 0ms / 1:00:00 (0%)</div>
+        <div class="tf-progress-container">
+          <div id="tf-progress-bar" style="width:0%"></div>
+        </div>
+        <div class="tf-controls">
+          <div>
+            <span style="margin-right:8px;font-weight:600">Game Speed:</span>
+            <button class="speed-btn s1 active" id="speed-1" data-speed="1">x1</button>
+            <button class="speed-btn s2" id="speed-2" data-speed="2">x2</button>
+            <button class="speed-btn s3" id="speed-3" data-speed="3">x3</button>
+          </div>
+          <div class="tf-spend">
+            <span style="font-weight:600">Spend minutes:</span>
+            <input type="number" id="tf-minutes-input" value="1" min="0">
+            <button class="btn-yellow" onclick="spendTF()">Time Warp</button>
+          </div>
+        </div>
+        <div class="tf-upgrades">
+          <div class="tf-upgrade-btn" onclick="buyTFUpgrade(0)">
+            <h4>Double TF Capacity [<span id="tf-up0-lvl">0</span>]</h4>
+            <div class="tf-detail" id="tf-up0-effect">1:00:00 → 2:00:00</div>
+            <div class="tf-detail" id="tf-up0-cost">Cost: 30:00 of TF</div>
+          </div>
+          <div class="tf-upgrade-btn" onclick="buyTFUpgrade(1)">
+            <h4>Increase TF Gain [<span id="tf-up1-lvl">0</span>]</h4>
+            <div class="tf-detail" id="tf-up1-effect">6:00 → 10:54</div>
+            <div class="tf-detail" id="tf-up1-cost">Cost: 1:00:00 of TF</div>
+          </div>
+        </div>
+        <div id="click-tf-area" style="text-align:center">
+          <button class="tf-ad-btn" id="click-tf-btn" onclick="clickForTF()">
+            Kliknij <span id="click-tf-count">235</span> razy aby otrzymac 6:00 TF
+          </button>
+          <div style="margin-top:6px;display:inline-block;width:300px;height:8px;background:#222;border-radius:4px;overflow:hidden">
+            <div id="click-tf-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#44ff44,#00ffaa);transition:width 0.1s"></div>
+          </div>
+          <div id="click-tf-status" style="margin-top:4px;font-size:0.85em;color:#888"></div>
+        </div>
+      </div>
+
+      <!-- CREDITS PANEL -->
+      <div id="panel-credits" class="panel" style="justify-content:center;align-items:center;gap:20px;">
+        <div class="credits-logo">REVOLVION</div>
+        <div class="credits-box">
+          <div class="credits-row credits-main">
+            <span class="credits-label">Twórca i autor</span>
+            <span class="credits-name">Mistrzu Shorts</span>
+          </div>
+          <div class="credits-divider"></div>
+          <div class="credits-row">
+            <span class="credits-label">Gatunek</span>
+            <span class="credits-value">Idle / Incremental</span>
+          </div>
+          <div class="credits-row">
+            <span class="credits-label">Opis</span>
+            <span class="credits-value">Gra idle o mnożnikach i cierpliwości</span>
+          </div>
+          <div class="credits-row">
+            <span class="credits-label">Silnik liczb</span>
+            <span class="credits-value">break_eternity.js (wbudowany)</span>
+          </div>
+          <div class="credits-row">
+            <span class="credits-label">Wersja</span>
+            <span class="credits-value">1.0</span>
+          </div>
+        </div>
+      </div>
+
+    </div><!-- end game-area -->
+
+    <!-- RIGHT NAV -->
+    <div id="right-nav">
+      <div id="nav-logo">
+        <canvas id="logo-canvas" width="50" height="50"></canvas>
+      </div>
+      <button class="nav-btn active" onclick="switchTab('main',this)">
+        <div class="nav-icon">🎮</div> Main
+      </button>
+      <button class="nav-btn" onclick="switchTab('achievements',this)">
+        <div class="nav-icon">⭐</div> Achievements
+      </button>
+      <button class="nav-btn" onclick="switchTab('statistics',this)">
+        <div class="nav-icon">📊</div> Statistics
+      </button>
+      <button class="nav-btn" onclick="switchTab('options',this)">
+        <div class="nav-icon">⚙️</div> Options
+      </button>
+      <button class="nav-btn" onclick="switchTab('help',this)">
+        <div class="nav-icon">❓</div> Help
+      </button>
+      <button class="nav-btn" onclick="switchTab('timeflux',this)">
+        <div class="nav-icon">⏳</div> Time Flux
+      </button>
+      <button class="nav-btn" onclick="switchTab('credits',this)">
+        <div class="nav-icon">📝</div> Credits
+      </button>
+    </div>
+  </div><!-- end main-wrapper -->
+
+  <!-- BOTTOM BAR -->
+  <div id="bottom-bar">
+    <div id="progress-fill" style="width:0%"></div>
+    <span id="progress-text">Progress to Infinity: 0%</span>
+
+  </div>
+</div>
+
+<script>
+// ============================================================
+// FIX 2: Wait for break_eternity to load before starting
+// ============================================================
+
+// Decimal is embedded inline - always available
+
+// ============================================================
+// WHEEL CONFIGURATION
+// ============================================================
+const WHEEL_CONFIG = [
+  { id:0, color:'#ff3333', name:'Red',    startLevel:1, baseSpeed:0.6,  speedPerLevel:0.1,  baseCost:5,       scalingBase:1.20 },
+  { id:1, color:'#ff8800', name:'Orange', startLevel:0, baseSpeed:0.3,  speedPerLevel:0.05, baseCost:99,      scalingBase:1.22 },
+  { id:2, color:'#ffee00', name:'Yellow', startLevel:0, baseSpeed:0.2,  speedPerLevel:0.04, baseCost:899,     scalingBase:1.24 },
+  { id:3, color:'#88ff00', name:'Lime',   startLevel:0, baseSpeed:0.15, speedPerLevel:0.025,baseCost:60000,   scalingBase:1.26 },
+  { id:4, color:'#00ffcc', name:'Cyan',   startLevel:0, baseSpeed:0.12, speedPerLevel:0.02, baseCost:9.77e6,  scalingBase:1.28 },
+  { id:5, color:'#4488ff', name:'Blue',   startLevel:0, baseSpeed:0.10, speedPerLevel:0.017,baseCost:1e11,    scalingBase:1.30 },
+  { id:6, color:'#aa44ff', name:'Purple', startLevel:0, baseSpeed:0.08, speedPerLevel:0.012,baseCost:1e16,    scalingBase:1.32 },
+  { id:7, color:'#ff44ff', name:'Pink',   startLevel:0, baseSpeed:0.06, speedPerLevel:0.010,baseCost:1e22,    scalingBase:1.34 },
+  { id:8, color:'#ffffff', name:'White',  startLevel:0, baseSpeed:0.05, speedPerLevel:0.008,baseCost:1e28,    scalingBase:1.36 },
+  { id:9, color:'#aabbcc', name:'Silver', startLevel:0, baseSpeed:0.04, speedPerLevel:0.006, baseCost:1e35,  scalingBase:1.38 },
+];
+
+// ============================================================
+// ============================================================
+// ACHIEVEMENTS DEFINITION
+// ============================================================
+const ACHIEVEMENTS_DEF = [
+  {
+    id:'ach001', num:'#001', name:'Pierwsze kroki',
+    desc:'Zdobądź 100 punktów',
+    check: g => g.score.gte(100)
+  },
+  {
+    id:'ach002', num:'#002', name:'Poważna sprawa',
+    desc:'Zdobądź 5,000,000 punktów',
+    check: g => g.score.gte(5000000)
+  },
+  {
+    id:'ach003', num:'#003', name:'Elite',
+    desc:'Zdobądź 1.337e13 punktów',
+    check: g => g.score.gte(new Decimal('1.337e13'))
+  },
+  {
+    id:'ach004', num:'#004', name:'Nice.',
+    desc:'Zdobądź 6.969e69 punktów',
+    check: g => g.score.gte(new Decimal('6.969e69'))
+  },
+  {
+    id:'ach005', num:'#005', name:'Googol',
+    desc:'Zdobądź 1e100 punktów',
+    check: g => g.score.gte(new Decimal('1e100'))
+  },
+  {
+    id:'ach006', num:'#006', name:'Kres możliwości',
+    desc:'Zdobądź 1.79e305 punktów',
+    check: g => g.score.gte(new Decimal('1.79e305'))
+  },
+];
+
+// ============================================================
+// NUMBER FORMATTING
+// ============================================================
+const SUFFIXES = [
+  // 1e300 - 1e63 (nowe sufiksy)
+  [1e300, 'NNn'],  [1e297, 'ONn'],  [1e294, 'SpNn'], [1e291, 'SxNn'],
+  [1e288, 'QiNn'], [1e285, 'QaNn'], [1e282, 'TNn'],  [1e279, 'DNn'],
+  [1e276, 'UNn'],  [1e273, 'Nn'],
+  [1e270, 'NOg'],  [1e267, 'OOg'],  [1e264, 'SpOg'], [1e261, 'SxOg'],
+  [1e258, 'QiOg'], [1e255, 'QaOg'], [1e252, 'TOg'],  [1e249, 'DOg'],
+  [1e246, 'UOg'],  [1e243, 'Og'],
+  [1e240, 'NSt'],  [1e237, 'OSt'],  [1e234, 'SpSt'], [1e231, 'SxSt'],
+  [1e228, 'QiSt'], [1e225, 'QaSt'], [1e222, 'TSt'],  [1e219, 'DSt'],
+  [1e216, 'USt'],  [1e213, 'St'],
+  [1e210, 'NSe'],  [1e207, 'OSe'],  [1e204, 'SpSe'], [1e201, 'SxSe'],
+  [1e198, 'QiSe'], [1e195, 'QaSe'], [1e192, 'TSe'],  [1e189, 'DSe'],
+  [1e186, 'USe'],  [1e183, 'Se'],
+  [1e180, 'NQt'],  [1e177, 'OQt'],  [1e174, 'SpQt'], [1e171, 'SxQt'],
+  [1e168, 'QiQt'], [1e165, 'QaQt'], [1e162, 'TQt'],  [1e159, 'DQt'],
+  [1e156, 'UQt'],  [1e153, 'Qt'],
+  [1e150, 'NQd'],  [1e147, 'OQd'],  [1e144, 'SpQd'], [1e141, 'SxQd'],
+  [1e138, 'QiQd'], [1e135, 'QaQd'], [1e132, 'TQd'],  [1e129, 'DQd'],
+  [1e126, 'UQd'],  [1e123, 'Qd'],
+  [1e120, 'NTg'],  [1e117, 'OTg'],  [1e114, 'SpTg'], [1e111, 'SxTg'],
+  [1e108, 'QiTg'], [1e105, 'QaTg'], [1e102, 'TTg'],  [1e99,  'DTg'],
+  [1e96,  'UTg'],  [1e93,  'Tg'],
+  [1e90,  'NVg'],  [1e87,  'OVg'],  [1e84,  'SpVg'], [1e81,  'SxVg'],
+  [1e78,  'QiVg'], [1e75,  'QaVg'], [1e72,  'TVg'],  [1e69,  'DVg'],
+  [1e66,  'UVg'],  [1e63,  'Vg'],
+  // 1e63 i poniżej (oryginalne)
+  [1e60, 'NoDc'], [1e57, 'OcDc'], [1e54, 'SpDc'],
+  [1e51, 'SxDc'], [1e48, 'QiDc'], [1e45, 'QaDc'], [1e42, 'TDc'],
+  [1e39, 'DDc'],  [1e36, 'UDc'],  [1e33, 'Dc'],   [1e30, 'No'],
+  [1e27, 'Oc'],   [1e24, 'Sp'],   [1e21, 'Sx'],   [1e18, 'Qi'],
+  [1e15, 'Qa'],   [1e12, 'T'],    [1e9,  'B'],    [1e6,  'M'],  [1e3, 'K'],
+];
+
+function formatNum(d) {
+  // FIX 4: Guard against null/undefined before constructing Decimal
+  if (d === null || d === undefined) return '0';
+  if (!(d instanceof Decimal)) {
+    try { d = new Decimal(d); } catch(e) { return '0'; }
+  }
+  if (d.lt(0)) return '-' + formatNum(d.neg());
+  if (d.isNaN()) return 'NaN';
+  if (!d.isFinite()) return '∞';
+
+  const e = d.e;
+
+  if (e >= 1e9) return 'e' + (Number.isFinite(e) ? formatBigInt(e) : '∞');
+  if (e >= 1e8) return 'e' + (Number.isFinite(e) ? e.toFixed(0) : '∞');
+  if (e >= 1e7) return 'e' + (Number.isFinite(e) ? e.toFixed(0) : '∞');
+  if (e >= 1e6) return 'e' + (Number.isFinite(e) ? e.toFixed(0) : '∞');
+  if (e >= 100000) return 'e' + (Number.isFinite(e) ? e.toFixed(0) : '∞');
+  if (e >= 10000) return d.toExponential(1).replace(/e\+?/, 'e');
+  if (e >= 1000) return d.toExponential(2).replace(/e\+?/, 'e');
+  if (e >= 303) return d.toExponential(3).replace(/e\+?/, 'e');
+
+  const n = d.toNumber();
+  if (n >= 1e303) return d.toExponential(3).replace(/e\+?/, 'e');
+
+  for (const [val, suf] of SUFFIXES) {
+    // Dla bardzo dużych liczb (>1e308) używamy porównania przez wykładnik
+    const valE = Math.floor(Math.log10(val));
+    if (d.e > valE || (d.e === valE && Math.abs(d.m) >= 1)) {
+      // x = d / val = (d.m * 10^d.e) / (1 * 10^valE) = d.m * 10^(d.e - valE)
+      const xExp = d.e - valE;
+      const x = Math.abs(d.m) * Math.pow(10, xExp);
+      let str;
+      if (x < 10) str = x.toFixed(3);
+      else if (x < 100) str = x.toFixed(2);
+      else str = x.toFixed(1);
+      return (d.m < 0 ? '-' : '') + str + suf;
+    }
+  }
+
+  if (n < 10) return n.toFixed(3);
+  if (n < 100) return n.toFixed(2);
+  return n.toFixed(1);
+}
+
+function formatBigInt(n) {
+  return n.toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function formatTime(seconds) {
+  const s = Math.floor(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+  return `${m}:${String(sec).padStart(2,'0')}`;
+}
+
+function formatTFTime(ms) {
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+  return `${m}:${String(s).padStart(2,'0')}`;
+}
+
+// ============================================================
+// GAME STATE
+// FIX: gs is declared as null and populated in initGS() which
+//      runs after Decimal is confirmed available, preventing
+//      "Decimal is not defined" crash on line ~1065.
+// ============================================================
+let gs = null;
+
+function initGS() {
+  gs = {
+    score: new Decimal(0),
+    wheels: WHEEL_CONFIG.map(cfg => ({
+      level: cfg.startLevel,
+      ascensions: 0,
+      mult: new Decimal(1),
+      lapFraction: 0,
+      rotation: Math.random() * 360,
+      lastAscendCost: null,
+      currentScalingBase: cfg.scalingBase,
+    })),
+    prestigeExp: new Decimal(1),
+    prestigeMult: new Decimal(1),
+    maxPrestigeExp: new Decimal(1),
+    maxPrestigeMult: new Decimal(1),
+    prestigeCount: 0,
+    bestPrestigeScore: new Decimal(0),
+    prestigeThresholdVal: new Decimal(1337000),
+    playtime: 0,
+    totalTime: 0,
+    lastUpdate: Date.now(),
+    lastSave: Date.now(),
+    achievements: [],
+    totalLaps: 0,
+    totalAscensions: 0,
+    totalSpent: new Decimal(0),
+    openedOptions: false,
+    timeFlux: 0,
+    tfCapacity: 3600000,
+    tfCapacityUpgrades: 0,
+    tfGainUpgrades: 0,
+    gameSpeed: 1,
+    oneClickPrestige: false,
+    achMult: new Decimal(1),
+  };
+}
+
+// ============================================================
+// WHEEL HELPERS
+// ============================================================
+function wheelSpeed(idx) {
+  const cfg = WHEEL_CONFIG[idx];
+  const w = gs.wheels[idx];
+  if (w.level === 0) return 0;
+  return cfg.baseSpeed + (w.level - 1) * cfg.speedPerLevel;
+}
+
+function maxLevel(idx) {
+  return 100 + gs.wheels[idx].ascensions * 10;
+}
+
+function upgradeCost(idx) {
+  const cfg = WHEEL_CONFIG[idx];
+  const w = gs.wheels[idx];
+  if (w.level === 0) {
+    return new Decimal(cfg.baseCost);
+  }
+  const scalingBase = w.currentScalingBase;
+  const baseCost = w.lastAscendCost ? w.lastAscendCost : new Decimal(cfg.baseCost);
+  return baseCost.mul(Decimal.pow(scalingBase, w.level));
+}
+
+function multGainPerLap(idx) {
+  const w = gs.wheels[idx];
+  if (w.level === 0) return new Decimal(0);
+  return new Decimal(0.01).mul(Decimal.pow(10, w.ascensions)).mul(gs.achMult);
+}
+
+function speedGainFromUpgrade(idx) {
+  return WHEEL_CONFIG[idx].speedPerLevel;
+}
+
+// ============================================================
+// SCORE CALCULATION
+// ============================================================
+function totalMultProduct() {
+  let product = new Decimal(1);
+  for (let i = 0; i < 10; i++) {
+    if (gs.wheels[i].level > 0) {
+      product = product.mul(gs.wheels[i].mult);
+    }
+  }
+  return product;
+}
+
+function scorePerLap() {
+  const product = totalMultProduct().mul(gs.prestigeMult);
+  return product.pow(gs.prestigeExp);
+}
+
+// ============================================================
+// PRESTIGE FORMULAS
+// Zatwierdzone formuły - double log z ciągłym wzrostem bez hardcap
+// ============================================================
+function calcPrestigeExp(score) {
+  // exp = 1.0 + 0.4543 * max(0, log10(log10(score)) - 1)^0.7
+  // Kalibracja: 1e308 -> 1.600, 1e10000 -> 1.980, rośnie ciągle
+  const log10score = score.log10().m * Math.pow(10, score.log10().e);
+  if (log10score <= 10) return new Decimal(1.0);
+  const dl = Math.max(0, Math.log10(log10score) - 1.0);
+  const val = 1.0 + 0.4543 * Math.pow(dl, 0.7);
+  return new Decimal(val);
+}
+
+function calcPrestigeMult(score) {
+  // log10(mult) = 1.0868 * max(0, log10(score) - 6.126)^0.613
+  // Kalibracja: 1.337e6 -> x1, 1e7 -> x10, 1e308 -> 1e36, rośnie ciągle
+  const OFFSET = 6.126; // log10(1.337e6)
+  const log10score = score.log10().m * Math.pow(10, score.log10().e);
+  if (log10score <= OFFSET) return new Decimal(1);
+  const x = log10score - OFFSET;
+  const log10mult = 1.0868 * Math.pow(x, 0.613);
+  // Decimal(10)^log10mult: rozkladamy na mantysę i wykładnik
+  const e = Math.floor(log10mult);
+  const m = Math.pow(10, log10mult - e);
+  const result = new Decimal(0);
+  result.m = m;
+  result.e = e;
+  return result;
+}
+
+function prestigeThreshold() {
+  // Próg rośnie x10 z każdym prestige: 1.337e6, 1.337e7, 1.337e8...
+  // Zapis: 1.337e6 * 10^prestigeCount
+  const e = Math.floor(6.126 + gs.prestigeCount);
+  const m = Math.pow(10, (6.126 + gs.prestigeCount) - e);
+  const result = new Decimal(0);
+  result.m = m;
+  result.e = e;
+  return result;
+}
+
+function canPrestige() {
+  // Dwa warunki: score > threshold ORAZ score > bestPrestigeScore * 10
+  const threshold = prestigeThreshold();
+  if (gs.score.lt(threshold)) return false;
+  if (gs.bestPrestigeScore && gs.score.lt(gs.bestPrestigeScore.mul(10))) return false;
+  return true;
+}
+
+// ============================================================
+// UPGRADE / ASCEND / PRESTIGE
+// ============================================================
+function buyUpgrade(idx) {
+  const w = gs.wheels[idx];
+  const ml = maxLevel(idx);
+  if (w.level >= ml) return;
+
+  const cost = upgradeCost(idx);
+  if (gs.score.lt(cost)) return;
+
+  gs.score = gs.score.sub(cost);
+  gs.totalSpent = gs.totalSpent.add(cost);
+
+  if (w.level === 0) {
+    w.level = 1;
+  } else {
+    w.level++;
+  }
+
+  window._uiFrame = 0; // force immediate UI refresh
+  updateUpgradeUI();
+}
+
+function ascendWheel(idx) {
+  const w = gs.wheels[idx];
+  const ml = maxLevel(idx);
+  if (w.level < ml) return;
+
+  w.lastAscendCost = upgradeCost(idx).div(w.currentScalingBase);
+  w.ascensions++;
+  w.level = 5;
+  w.currentScalingBase = WHEEL_CONFIG[idx].scalingBase + w.ascensions * 0.01;
+  gs.totalAscensions++;
+
+  window._uiFrame = 0;
+  updateUpgradeUI();
+}
+
+function tryPrestige() {
+  if (!canPrestige()) return;
+
+  // Nowe wartości z nowych formuł (zawsze wyższe bo score > bestScore*10)
+  gs.prestigeExp = calcPrestigeExp(gs.score);
+  gs.prestigeMult = calcPrestigeMult(gs.score);
+
+  // Aktualizuj max (dla statystyk)
+  gs.maxPrestigeExp = Decimal.max(gs.prestigeExp, gs.maxPrestigeExp);
+  gs.maxPrestigeMult = Decimal.max(gs.prestigeMult, gs.maxPrestigeMult);
+
+  // Zapisz rekord score
+  gs.bestPrestigeScore = gs.score;
+  gs.prestigeCount++;
+
+  // Reset
+  gs.score = new Decimal(0);
+  gs.wheels = WHEEL_CONFIG.map((cfg) => ({
+    level: cfg.startLevel,
+    ascensions: 0,
+    mult: new Decimal(1),
+    lapFraction: 0,
+    rotation: Math.random() * 360,
+    lastAscendCost: null,
+    currentScalingBase: cfg.scalingBase,
+  }));
+  gs.playtime = 0;
+  gs.totalLaps = 0;
+  gs.totalSpent = new Decimal(0);
+
+  updateAll();
+}
+
+// ============================================================
+// GAME LOOP
+// FIX 5: Removed duplicate requestAnimationFrame call.
+//         gameLoop now only calls rAF once at the end.
+// ============================================================
+let gameLoopRunning = false; // FIX 6: Guard against double loop start
+
+function gameLoop() {
+  try {
+  const now = Date.now();
+  let dtMs = now - gs.lastUpdate;
+  gs.lastUpdate = now;
+
+  // FIX 7: Cap dtMs to 5000ms to prevent runaway ticks on tab switch/resume
+  dtMs = Math.min(dtMs, 5000);
+
+  // Offline TF accumulation - only if more than 1s has passed
+  if (dtMs > 1000) {
+    const offlineMs = dtMs - 1000;
+    const tfGainRate = 0.1 * Math.pow(1.8, gs.tfGainUpgrades);
+    const tfGained = offlineMs * tfGainRate;
+    gs.timeFlux = Math.min(gs.timeFlux + tfGained, gs.tfCapacity);
+  }
+
+  let dt = (dtMs / 1000) * gs.gameSpeed;
+  dt = Math.min(dt, 5);
+
+  // Drain TF for speed boosts: x2 = 1 TF/sec, x3 = 2 TF/sec
+  if (gs.gameSpeed === 2) {
+    const drain = (dtMs / 1000) * 1000; // 1000ms TF per real second
+    gs.timeFlux = Math.max(0, gs.timeFlux - drain);
+    if (gs.timeFlux <= 0) { gs.gameSpeed = 1; }
+  } else if (gs.gameSpeed === 3) {
+    const drain = (dtMs / 1000) * 2000; // 2000ms TF per real second
+    gs.timeFlux = Math.max(0, gs.timeFlux - drain);
+    if (gs.timeFlux <= 0) { gs.gameSpeed = 1; }
+  }
+
+  gs.playtime += dtMs / 1000;
+  gs.totalTime += dtMs / 1000;
+
+  for (let i = 0; i < 10; i++) {
+    const w = gs.wheels[i];
+    if (w.level === 0) continue;
+
+    const speed = wheelSpeed(i);
+    const prevFrac = w.lapFraction;
+    w.lapFraction += speed * dt;
+
+    // FIX 8: Use integer subtraction instead of Math.floor to count laps correctly
+    const lapsCompleted = Math.floor(w.lapFraction) - Math.floor(prevFrac);
+
+    if (lapsCompleted > 0) {
+      const gain = multGainPerLap(i).mul(lapsCompleted);
+      w.mult = w.mult.add(gain);
+
+      const spl = scorePerLap().mul(lapsCompleted);
+      gs.score = gs.score.add(spl);
+      gs.totalLaps += lapsCompleted;
+    }
+
+    w.rotation = (w.lapFraction % 1) * 360;
+  }
+
+  // Auto-save every 30s
+  if (now - gs.lastSave > 30000) {
+    saveGame();
+    gs.lastSave = now;
+  }
+
+  checkAchievements();
+
+  if (activeTab === 'main') {
+    updateMainUI();
+  } else if (activeTab === 'statistics') {
+    updateStatsUI();
+  } else if (activeTab === 'timeflux') {
+    updateTFUI();
+  }
+
+  updateTopBar();
+  updateBottomBar();
+
+  } catch(err) {
+    console.error('gameLoop error:', err);
+  }
+  requestAnimationFrame(gameLoop);
+}
+
+// ============================================================
+// ACHIEVEMENTS
+// ============================================================
+function checkAchievements() {
+  if (!gs.achievements) gs.achievements = [];
+  let changed = false;
+  for (const ach of ACHIEVEMENTS_DEF) {
+    if (!gs.achievements.includes(ach.id) && ach.check(gs)) {
+      gs.achievements.push(ach.id);
+      changed = true;
+    }
+  }
+  if (changed) {
+    gs.achMult = new Decimal(1.01).pow(gs.achievements.length);
+    if (activeTab === 'achievements') updateAchievementsUI();
+  }
+  return changed;
+}
+
+// ============================================================
+// UI UPDATE
+// ============================================================
+let activeTab = 'main';
+
+function switchTab(tab, btn) {
+  activeTab = tab;
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.getElementById('panel-' + tab).classList.add('active');
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+
+  if (tab === 'options') gs.openedOptions = true;
+  if (tab === 'achievements') updateAchievementsUI();
+  if (tab === 'statistics') updateStatsUI();
+  if (tab === 'timeflux') updateTFUI();
+}
+
+function updateAll() {
+  updateTopBar();
+  updateMainUI();
+  updateBottomBar();
+  if (activeTab === 'achievements') updateAchievementsUI();
+  if (activeTab === 'statistics') updateStatsUI();
+  if (activeTab === 'timeflux') updateTFUI();
+}
+
+function updateTopBar() {
+  const bar = document.getElementById('mult-bar');
+  if (!bar) return;
+  let html = '';
+  for (let i = 0; i < 10; i++) {
+    const cfg = WHEEL_CONFIG[i];
+    const w = gs.wheels[i];
+    if (i > 0) html += '<span class="mult-sep">X</span>';
+    html += `<span class="mult-entry"><span class="mult-val" style="color:${cfg.color}">${formatNum(w.mult)}</span></span>`;
+  }
+  // Prestige mult na końcu — oddzielony separatorem i wyróżniony kolorem
+  if (gs.prestigeCount > 0) {
+    html += '<span class="mult-sep" style="margin:0 6px;color:#554">|</span>';
+    html += `<span class="mult-entry"><span class="prestige-mult-val">×${formatNum(gs.prestigeMult)}</span></span>`;
+  }
+  bar.innerHTML = html;
+}
+
+function updateMainUI() {
+  const scoreEl = document.getElementById('score-display');
+  if (scoreEl) scoreEl.textContent = formatNum(gs.score);
+
+  const spl = scorePerLap();
+  const product = totalMultProduct().mul(gs.prestigeMult);
+  const expStr = gs.prestigeExp.toFixed(3);
+
+  const revScore = document.getElementById('rev-score-display');
+  const revLabel = document.getElementById('rev-label-display');
+  if (revScore) revScore.innerHTML = `+${formatNum(product)}<sup>${expStr}</sup>`;
+  if (revLabel) revLabel.textContent = `+${formatNum(spl)} / rev`;
+
+  drawWheelCanvas();
+  // Only rebuild upgrade UI every 15 frames to avoid destroying buttons during clicks
+  if (!window._uiFrame) window._uiFrame = 0;
+  window._uiFrame++;
+  if (window._uiFrame % 15 === 0) updateUpgradeUI();
+
+  const prestigeArea = document.getElementById('prestige-btn-area');
+  const prestigeBtn = document.getElementById('prestige-btn');
+  if (!prestigeArea || !prestigeBtn) return;
+
+  const threshold = prestigeThreshold();
+  const ready = canPrestige();
+
+  // Pokaż przycisk gdy score >= 10% progu (żeby gracz widział cel)
+  if (gs.score.gte(threshold.mul(0.1)) || gs.score.gte(1e5)) {
+    prestigeArea.style.display = 'block';
+    const newExp = calcPrestigeExp(gs.score);
+    const newMult = calcPrestigeMult(gs.score);
+
+    if (ready) {
+      prestigeBtn.disabled = false;
+      prestigeBtn.textContent = `⚡ PRESTIGE (^${newExp.toFixed(3)}, x${formatNum(newMult)}) ⚡`;
+    } else {
+      prestigeBtn.disabled = true;
+      // Pokaż co blokuje
+      const needThreshold = gs.score.lt(threshold);
+      const needRecord = gs.bestPrestigeScore && gs.score.lt(gs.bestPrestigeScore.mul(10));
+      if (needThreshold) {
+        const pct = gs.score.gt(0) ? Math.min(99, gs.score.log10().m * Math.pow(10, gs.score.log10().e) / (threshold.log10().m * Math.pow(10, threshold.log10().e)) * 100) : 0;
+        prestigeBtn.textContent = `Prestige: ${formatNum(gs.score)} / ${formatNum(threshold)} (${pct.toFixed(1)}%)`;
+      } else if (needRecord) {
+        const needed = gs.bestPrestigeScore.mul(10);
+        prestigeBtn.textContent = `Pobij rekord: ${formatNum(gs.score)} / ${formatNum(needed)}`;
+      } else {
+        prestigeBtn.textContent = `Prestige dostępny wkrótce...`;
+      }
+    }
+  } else {
+    prestigeArea.style.display = 'none';
+  }
+}
+
+function updateUpgradeUI() {
+  const container = document.getElementById('left-upgrades');
+  if (!container) return;
+  let html = '';
+
+  for (let i = 0; i < 10; i++) {
+    const cfg = WHEEL_CONFIG[i];
+    const w = gs.wheels[i];
+    const ml = maxLevel(i);
+
+    // Only show wheel i if wheel i-1 is unlocked (or it's the first wheel)
+    if (i > 0 && gs.wheels[i-1].level === 0) continue;
+
+    const cost = upgradeCost(i);
+    const canAfford = gs.score.gte(cost);
+    const isMaxed = w.level >= ml;
+    const speed = wheelSpeed(i);
+    const nextUpgrade = speedGainFromUpgrade(i);
+    const isUnlocked = w.level > 0;
+    const levelDisplay = isUnlocked ? `${w.level}/${ml}` : '0/...';
+
+    let topInfo = isUnlocked
+      ? `Laps/s: ${speed.toFixed(3)} [+${nextUpgrade.toFixed(3)}]`
+      : `Unlock: ${cfg.name}`;
+
+    let hasBadge = isUnlocked && canAfford && !isMaxed;
+    let bottomHTML = '';
+
+    if (isMaxed) {
+      bottomHTML = `
+        <div class="asc-info" style="border-color:${cfg.color}33">
+          <div>${cfg.name} Asc. #${w.ascensions}</div>
+          <div>Asc. Power: x${Math.pow(10, w.ascensions).toFixed(0)}</div>
+          <div>Level: ${w.level}/${ml}</div>
+          <div>Mult Gain: x${formatNum(multGainPerLap(i))}</div>
+        </div>
+        <button class="upgrade-btn ascend-btn" data-action="ascend" data-idx="${i}">Ascend</button>
+      `;
+    } else {
+      const showBadge = canAfford && !isMaxed;
+      bottomHTML = `<button class="upgrade-btn" data-action="buy" data-idx="${i}" ${canAfford?'':'disabled'}>$ ${formatNum(cost)}</button>`;
+      hasBadge = showBadge;
+    }
+
+    html += `
+      <div class="upgrade-card" style="border-left: 3px solid ${cfg.color}; background: linear-gradient(90deg, ${cfg.color}33, #12121e); box-shadow: inset 0 0 12px ${cfg.color}11;">
+        <div class="upgrade-top">
+          <span>${topInfo}</span>
+          ${hasBadge ? '<span class="upgrade-badge">Buy!</span>' : `<span style="font-size:0.75em;color:#888">${levelDisplay}</span>`}
+        </div>
+        <div class="upgrade-bottom">
+          ${bottomHTML}
+        </div>
+      </div>
+    `;
+  }
+
+  container.innerHTML = html;
+
+  // Synchronizuj mobilny panel ulepszeń
+  const mobileScroll = document.getElementById('mobile-upgrades-scroll');
+  if (mobileScroll) mobileScroll.innerHTML = html;
+}
+
+function updateAchievementsUI() {
+  const count = gs.achievements.length;
+  const countEl = document.getElementById('ach-count-text');
+  const bonusEl = document.getElementById('ach-bonus-text');
+  if (countEl) countEl.textContent = `You have ${count} achievement${count !== 1 ? 's' : ''}!`;
+  if (bonusEl) bonusEl.textContent = `They give x${formatNum(gs.achMult)} mult to mult gain.`;
+
+  const grid = document.getElementById('ach-grid');
+  if (!grid) return;
+  let html = '';
+  for (const ach of ACHIEVEMENTS_DEF) {
+    const unlocked = gs.achievements.includes(ach.id);
+    const escapedDesc = ach.desc.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    html += `<div class="ach-tile ${unlocked ? 'unlocked' : ''}">
+      <span class="ach-tooltip">${escapedDesc}</span>
+      <div class="ach-num">${ach.num}</div>
+      <div>${ach.name}</div>
+    </div>`;
+  }
+  grid.innerHTML = html;
+}
+
+function updateStatsUI() {
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+
+  set('stat-playtime', `Playtime: ${formatTime(gs.playtime)}`);
+  set('stat-totaltime', `Total time: ${formatTime(gs.totalTime)}`);
+  set('stat-achievements', `Achievements: ${gs.achievements.length}`);
+
+  // Ascension Power: bazowo 10 (jedno koło na poziomie 0 daje 10x base)
+  // Formuła: 10 * produkt(10^asc_i) dla każdego koła
+  let totalAscPower = new Decimal(10);
+  for (let i = 0; i < 10; i++) {
+    if (gs.wheels[i].ascensions > 0) {
+      totalAscPower = totalAscPower.mul(Decimal.pow(10, gs.wheels[i].ascensions));
+    }
+  }
+  set('stat-ascpower', `Ascension Power: ${formatNum(totalAscPower)}`);
+  set('stat-prestige', `Prestige Count: ${gs.prestigeCount}`);
+  set('stat-laps', `Total Laps: ${formatNum(gs.totalLaps)}`);
+  set('stat-exponent', `Prestige Exponent: ${gs.prestigeExp.toFixed(4)}`);
+  set('stat-pmult', `Prestige Mult: ${formatNum(gs.prestigeMult)}`);
+}
+
+function updateBottomBar() {
+  // Formula: progress = log10(score) / log10(1.8e308) * 100
+  const LOG_LIMIT = 308.2553;
+  let progress = 0;
+  try {
+    if (gs && gs.score && gs.score.gt(0)) {
+      const logDecimal = gs.score.log10();
+      const logVal = logDecimal.m * Math.pow(10, logDecimal.e);
+      progress = Math.max(0, Math.min(100, (logVal / LOG_LIMIT) * 100));
+    }
+  } catch(e) { progress = 0; }
+
+  const fill = document.getElementById('progress-fill');
+  const text = document.getElementById('progress-text');
+  if (fill) fill.style.width = progress.toFixed(2) + '%';
+  if (text) text.textContent = `Progress to Infinity: ${progress.toFixed(2)}%`;
+
+}
+
+function updateTFUI() {
+  const tfPct = gs.tfCapacity > 0 ? (gs.timeFlux / gs.tfCapacity * 100) : 0;
+  const gainMinPerHour = 6 * Math.pow(1.8, gs.tfGainUpgrades);
+
+  const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  const setInner = (id, txt) => { const el = document.getElementById(id); if (el) el.innerHTML = txt; };
+
+  set('tf-gain-text', `You are gaining ${gainMinPerHour.toFixed(1)} minutes of Time Flux per hour offline`);
+  set('tf-amount-text', `Time Flux: ${formatTFTime(gs.timeFlux)} / ${formatTFTime(gs.tfCapacity)} (${tfPct.toFixed(0)}%)`);
+
+  const bar = document.getElementById('tf-progress-bar');
+  if (bar) bar.style.width = tfPct.toFixed(1) + '%';
+
+  set('tf-up0-lvl', gs.tfCapacityUpgrades);
+  set('tf-up1-lvl', gs.tfGainUpgrades);
+
+  const newCap = gs.tfCapacity * 2;
+  set('tf-up0-effect', `${formatTFTime(gs.tfCapacity)} → ${formatTFTime(newCap)}`);
+  const cost0 = 1800000 * Math.pow(3, gs.tfCapacityUpgrades);
+  set('tf-up0-cost', `Cost: ${formatTFTime(cost0)} of TF`);
+
+  const newGain = gainMinPerHour * 1.8;
+  set('tf-up1-effect', `${gainMinPerHour.toFixed(2)} → ${newGain.toFixed(2)} min/hr`);
+  const cost1 = 3600000 * Math.pow(2, gs.tfGainUpgrades);
+  set('tf-up1-cost', `Cost: ${formatTFTime(cost1)} of TF`);
+
+  ['speed-1','speed-2','speed-3'].forEach((id, i) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle('active', gs.gameSpeed === i + 1);
+  });
+}
+
+// ============================================================
+// CANVAS DRAWING
+// ============================================================
+function drawWheelCanvas() {
+  const canvas = document.getElementById('wheel-canvas');
+  if (!canvas) return;
+  const parent = document.getElementById('center-game');
+  if (!parent) return;
+
+  // Canvas is now in-flow below score+rev-info, so calculate available height
+  const usedHeight = 120; // approx score + rev-info height in px
+  const availH = Math.max(50, parent.clientHeight - usedHeight);
+  const size = Math.min(parent.clientWidth * 0.85, availH, 320);
+  if (size <= 0) return; // FIX 11: Don't draw if size is invalid
+  canvas.width = size;
+  canvas.height = size;
+
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const activeWheels = WHEEL_CONFIG.filter((_, i) => gs.wheels[i].level > 0);
+
+  if (activeWheels.length === 0) return;
+
+  const minR = size * 0.08;
+  const maxR = size * 0.47;
+  const rStep = (maxR - minR) / Math.max(activeWheels.length, 1);
+
+  activeWheels.forEach((cfg, idx) => {
+    const i = cfg.id;
+    const w = gs.wheels[i];
+    const r = minR + rStep * idx + rStep * 0.5;
+    const lapPct = w.lapFraction % 1;
+
+    // Background ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = cfg.color + '22';
+    ctx.lineWidth = rStep * 0.4;
+    ctx.stroke();
+
+    // Progress arc
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + lapPct * Math.PI * 2);
+    ctx.strokeStyle = cfg.color;
+    ctx.lineWidth = rStep * 0.4;
+    ctx.stroke();
+
+    // Tip dot
+    const angle = -Math.PI / 2 + lapPct * Math.PI * 2;
+    const tx = cx + Math.cos(angle) * r;
+    const ty = cy + Math.sin(angle) * r;
+    ctx.beginPath();
+    ctx.arc(tx, ty, rStep * 0.35, 0, Math.PI * 2);
+    ctx.fillStyle = cfg.color;
+    ctx.fill();
+  });
+}
+
+// FIX 12: Replace createConicGradient (not widely supported) with arc segments
+let logoAngle = 0;
+function animateLogo() {
+  const c = document.getElementById('logo-canvas');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  const cx = 25, cy = 25, r = 20;
+  logoAngle += 0.02;
+
+  ctx.clearRect(0, 0, 50, 50);
+
+  for (let i = 0; i < 10; i++) {
+    const cfg = WHEEL_CONFIG[i];
+    const start = (i / 10) * Math.PI * 2 + logoAngle;
+    const end = ((i + 0.9) / 10) * Math.PI * 2 + logoAngle;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, start, end);
+    ctx.strokeStyle = cfg.color;
+    ctx.lineWidth = 7;
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+
+  requestAnimationFrame(animateLogo);
+}
+
+// ============================================================
+// TIME FLUX
+// ============================================================
+function setSpeed(s) {
+  gs.gameSpeed = s;
+  updateTFUI();
+}
+
+function spendTF() {
+  const input = document.getElementById('tf-minutes-input');
+  const minutes = parseFloat(input ? input.value : 1) || 1;
+  const ms = minutes * 60 * 1000;
+  if (gs.timeFlux < ms) {
+    alert('Not enough Time Flux!');
+    return;
+  }
+  gs.timeFlux -= ms;
+  simulateTime(minutes * 60);
+  updateTFUI();
+}
+
+function simulateTime(dt) {
+  // FIX 13: Increased chunk size for better performance on large time warps
+  const chunk = 1.0;
+  let remaining = dt;
+  while (remaining > 0) {
+    const step = Math.min(chunk, remaining);
+    remaining -= step;
+    for (let i = 0; i < 10; i++) {
+      const w = gs.wheels[i];
+      if (w.level === 0) continue;
+      const speed = wheelSpeed(i);
+      const prevFrac = w.lapFraction;
+      w.lapFraction += speed * step;
+      const lapsCompleted = Math.floor(w.lapFraction) - Math.floor(prevFrac);
+      if (lapsCompleted > 0) {
+        w.mult = w.mult.add(multGainPerLap(i).mul(lapsCompleted));
+        gs.score = gs.score.add(scorePerLap().mul(lapsCompleted));
+        gs.totalLaps += lapsCompleted;
+      }
+      w.rotation = (w.lapFraction % 1) * 360;
+    }
+  }
+}
+
+function buyTFUpgrade(idx) {
+  if (idx === 0) {
+    const cost = 1800000 * Math.pow(3, gs.tfCapacityUpgrades);
+    if (gs.timeFlux < cost) { alert('Not enough TF!'); return; }
+    gs.timeFlux -= cost;
+    gs.tfCapacityUpgrades++;
+    gs.tfCapacity *= 2;
+  } else {
+    const cost = 3600000 * Math.pow(2, gs.tfGainUpgrades);
+    if (gs.timeFlux < cost) { alert('Not enough TF!'); return; }
+    gs.timeFlux -= cost;
+    gs.tfGainUpgrades++;
+  }
+  updateTFUI();
+}
+
+// ============================================================
+// CLICK FOR TF (replaces Watch Ad)
+// 235 clicks required, 6-minute cooldown between completions
+// ============================================================
+let clickTFCount = 0;
+const CLICK_TF_REQUIRED = 235;
+const CLICK_TF_COOLDOWN = 6 * 60 * 1000; // 6 minutes in ms
+let clickTFCooldownUntil = 0;
+let clickTFCooldownTimer = null;
+
+function clickForTF() {
+  const now = Date.now();
+
+  // On cooldown?
+  if (now < clickTFCooldownUntil) {
+    return; // button is disabled, do nothing
+  }
+
+  clickTFCount++;
+
+  const remaining = CLICK_TF_REQUIRED - clickTFCount;
+  const pct = (clickTFCount / CLICK_TF_REQUIRED * 100).toFixed(1);
+
+  const bar = document.getElementById('click-tf-bar');
+  const countEl = document.getElementById('click-tf-count');
+  const status = document.getElementById('click-tf-status');
+
+  if (bar) bar.style.width = pct + '%';
+  if (countEl) countEl.textContent = remaining > 0 ? remaining : 0;
+
+  if (clickTFCount >= CLICK_TF_REQUIRED) {
+    // Give TF reward
+    gs.timeFlux = Math.min(gs.timeFlux + 360000, gs.tfCapacity);
+    updateTFUI();
+
+    // Reset click counter
+    clickTFCount = 0;
+    if (bar) bar.style.width = '0%';
+
+    // Start cooldown
+    clickTFCooldownUntil = now + CLICK_TF_COOLDOWN;
+    const btn = document.getElementById('click-tf-btn');
+    if (btn) btn.disabled = true;
+    if (status) status.textContent = '';
+    if (countEl) countEl.textContent = CLICK_TF_REQUIRED;
+
+    // Update cooldown display every second
+    if (clickTFCooldownTimer) clearInterval(clickTFCooldownTimer);
+    clickTFCooldownTimer = setInterval(() => {
+      const left = Math.max(0, clickTFCooldownUntil - Date.now());
+      const mins = Math.floor(left / 60000);
+      const secs = Math.floor((left % 60000) / 1000);
+      const statusEl = document.getElementById('click-tf-status');
+      const btnEl = document.getElementById('click-tf-btn');
+      if (left <= 0) {
+        clearInterval(clickTFCooldownTimer);
+        clickTFCooldownTimer = null;
+        if (statusEl) statusEl.textContent = '';
+        if (btnEl) { btnEl.disabled = false; }
+      } else {
+        if (statusEl) statusEl.textContent = `Dostepne za: ${mins}:${String(secs).padStart(2,'0')}`;
+      }
+    }, 1000);
+
+  } else {
+    if (status) status.textContent = `${clickTFCount} / ${CLICK_TF_REQUIRED}`;
+  }
+}
+
+// ============================================================
+// HELP TABS
+// ============================================================
+function showHelpTab(btn, tabId) {
+  document.querySelectorAll('.help-tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.help-content').forEach(c => c.style.display = 'none');
+  btn.classList.add('active');
+  const el = document.getElementById(tabId);
+  if (el) el.style.display = 'block';
+}
+
+// ============================================================
+// SAVE / LOAD
+// ============================================================
+function saveGame() {
+  try {
+    const save = {
+      version: 1,
+      score: gs.score.toString(),
+      wheels: gs.wheels.map(w => ({
+        level: w.level,
+        ascensions: w.ascensions,
+        mult: w.mult.toString(),
+        lapFraction: w.lapFraction,
+        rotation: w.rotation,
+        lastAscendCost: w.lastAscendCost ? w.lastAscendCost.toString() : null,
+        currentScalingBase: w.currentScalingBase,
+      })),
+      prestigeExp: gs.prestigeExp.toString(),
+      prestigeMult: gs.prestigeMult.toString(),
+      maxPrestigeExp: gs.maxPrestigeExp.toString(),
+      maxPrestigeMult: gs.maxPrestigeMult.toString(),
+      prestigeCount: gs.prestigeCount,
+      bestPrestigeScore: gs.bestPrestigeScore ? gs.bestPrestigeScore.toString() : '0',
+      playtime: gs.playtime,
+      totalTime: gs.totalTime,
+      achievements: gs.achievements,
+      totalLaps: gs.totalLaps,
+      totalAscensions: gs.totalAscensions,
+      totalSpent: gs.totalSpent.toString(),
+      openedOptions: gs.openedOptions,
+      timeFlux: gs.timeFlux,
+      tfCapacity: gs.tfCapacity,
+      tfCapacityUpgrades: gs.tfCapacityUpgrades,
+      tfGainUpgrades: gs.tfGainUpgrades,
+      gameSpeed: gs.gameSpeed,
+      oneClickPrestige: gs.oneClickPrestige,
+      lastUpdate: Date.now(),
+      clickTFCooldownUntil: clickTFCooldownUntil,
+      clickTFCount: clickTFCount,
+    };
+    localStorage.setItem('revolvion_save', JSON.stringify(save));
+  } catch (e) {
+    console.error('Save failed:', e);
+  }
+}
+
+function loadGame() {
+  try {
+    const raw = localStorage.getItem('revolvion_save');
+    if (!raw) return;
+    const save = JSON.parse(raw);
+
+    gs.score = new Decimal(save.score || 0);
+    if (save.wheels) {
+      save.wheels.forEach((sw, i) => {
+        if (i < gs.wheels.length) {
+          gs.wheels[i].level = sw.level || 0;
+          gs.wheels[i].ascensions = sw.ascensions || 0;
+          gs.wheels[i].mult = new Decimal(sw.mult || 1);
+          gs.wheels[i].lapFraction = sw.lapFraction || 0;
+          gs.wheels[i].rotation = sw.rotation || 0;
+          gs.wheels[i].lastAscendCost = sw.lastAscendCost ? new Decimal(sw.lastAscendCost) : null;
+          gs.wheels[i].currentScalingBase = sw.currentScalingBase || WHEEL_CONFIG[i].scalingBase;
+        }
+      });
+    }
+    gs.prestigeExp = new Decimal(save.prestigeExp || 1);
+    gs.prestigeMult = new Decimal(save.prestigeMult || 1);
+    gs.maxPrestigeExp = new Decimal(save.maxPrestigeExp || 1);
+    gs.maxPrestigeMult = new Decimal(save.maxPrestigeMult || 1);
+    gs.prestigeCount = save.prestigeCount || 0;
+    gs.bestPrestigeScore = new Decimal(save.bestPrestigeScore || 0);
+    gs.playtime = save.playtime || 0;
+    gs.totalTime = save.totalTime || 0;
+    gs.achievements = save.achievements || [];
+    gs.totalLaps = save.totalLaps || 0;
+    gs.totalAscensions = save.totalAscensions || 0;
+    gs.totalSpent = new Decimal(save.totalSpent || 0);
+    gs.openedOptions = save.openedOptions || false;
+    gs.timeFlux = save.timeFlux || 0;
+    gs.tfCapacity = save.tfCapacity || 3600000;
+    gs.tfCapacityUpgrades = save.tfCapacityUpgrades || 0;
+    gs.tfGainUpgrades = save.tfGainUpgrades || 0;
+    gs.gameSpeed = save.gameSpeed || 1;
+    gs.oneClickPrestige = save.oneClickPrestige || false;
+    gs.achMult = new Decimal(1.01).pow(gs.achievements.length);
+
+    // Restore click TF cooldown
+    clickTFCooldownUntil = save.clickTFCooldownUntil || 0;
+    clickTFCount = save.clickTFCount || 0;
+    // Re-arm cooldown timer if still active
+    if (clickTFCooldownUntil > Date.now()) {
+      const btn = document.getElementById('click-tf-btn');
+      if (btn) btn.disabled = true;
+      if (clickTFCooldownTimer) clearInterval(clickTFCooldownTimer);
+      clickTFCooldownTimer = setInterval(() => {
+        const left = Math.max(0, clickTFCooldownUntil - Date.now());
+        const mins = Math.floor(left / 60000);
+        const secs = Math.floor((left % 60000) / 1000);
+        const statusEl = document.getElementById('click-tf-status');
+        const btnEl = document.getElementById('click-tf-btn');
+        if (left <= 0) {
+          clearInterval(clickTFCooldownTimer);
+          clickTFCooldownTimer = null;
+          if (statusEl) statusEl.textContent = '';
+          if (btnEl) btnEl.disabled = false;
+        } else {
+          if (statusEl) statusEl.textContent = 'Dostepne za: ' + mins + ':' + String(secs).padStart(2,'0');
+        }
+      }, 1000);
+    }
+
+    // Offline TF accumulation
+    const offlineMs = Date.now() - (save.lastUpdate || Date.now());
+    if (offlineMs > 5000) {
+      const tfGainRate = 0.1 * Math.pow(1.8, gs.tfGainUpgrades);
+      const tfGained = offlineMs * tfGainRate;
+      gs.timeFlux = Math.min(gs.timeFlux + tfGained, gs.tfCapacity);
+    }
+
+  } catch (e) {
+    console.error('Load failed:', e);
+  }
+}
+
+function exportSave() {
+  saveGame();
+  const raw = localStorage.getItem('revolvion_save') || '';
+  try {
+    const encoded = btoa(unescape(encodeURIComponent(raw))); // FIX 14: Unicode-safe btoa
+    const el = document.getElementById('save-text');
+    if (el) el.value = encoded;
+  } catch(e) {
+    console.error('Export failed:', e);
+  }
+}
+
+function importSave() {
+  const el = document.getElementById('save-text');
+  if (!el) return;
+  const encoded = el.value.trim();
+  if (!encoded) return;
+  try {
+    const raw = decodeURIComponent(escape(atob(encoded))); // FIX 14: Unicode-safe atob
+    localStorage.setItem('revolvion_save', raw);
+    loadGame();
+    updateAll();
+    alert('Save imported!');
+  } catch (e) {
+    alert('Invalid save data!');
+  }
+}
+
+function manualSave() {
+  saveGame();
+  // FIX 15: Use ID-targeted button, not a CSS class selector (class matches multiple elements)
+  const btn = document.getElementById('manual-save-btn');
+  if (!btn) return;
+  const orig = btn.textContent;
+  btn.textContent = '✓ Saved!';
+  setTimeout(() => btn.textContent = orig, 1500);
+}
+
+function hardReset() {
+  if (!confirm('Are you sure? This will delete ALL progress!')) return;
+  localStorage.removeItem('revolvion_save');
+  location.reload();
+}
+
+// ============================================================
+// OPTIONS EVENT LISTENERS
+// FIX 16: Moved all event listeners inside DOMContentLoaded
+//         so elements are guaranteed to exist when bound
+// ============================================================
+document.addEventListener('DOMContentLoaded', function() {
+  // ---- MOBILE NAV ----
+  function toggleMobileNav() {
+    document.getElementById('mobile-nav-drawer').classList.toggle('open');
+    document.getElementById('mobile-nav-overlay').classList.toggle('open');
+  }
+  window.toggleMobileNav = toggleMobileNav;
+
+  function closeMobileNav() {
+    document.getElementById('mobile-nav-drawer').classList.remove('open');
+    document.getElementById('mobile-nav-overlay').classList.remove('open');
+  }
+  window.closeMobileNav = closeMobileNav;
+
+  // Sync active class on mobile nav buttons when switchTab is called
+  const _origSwitchTab = window.switchTab;
+  window.switchTab = function(tab, btn) {
+    _origSwitchTab(tab, btn);
+    // Sync mobile nav active state
+    document.querySelectorAll('.mobile-nav-btn').forEach(b => b.classList.remove('active'));
+    const mobileIdx = ['main','achievements','statistics','options','help','timeflux','credits'].indexOf(tab);
+    const mobileBtns = document.querySelectorAll('.mobile-nav-btn');
+    if (mobileIdx >= 0 && mobileBtns[mobileIdx]) mobileBtns[mobileIdx].classList.add('active');
+  };
+
+  // Mobile action buttons
+  document.getElementById('mob-buy-btn').addEventListener('click', () => {
+    for (let i = 0; i < 10; i++) {
+      if (gs.wheels[i].level < maxLevel(i)) buyUpgrade(i);
+    }
+  });
+  document.getElementById('mob-max-btn').addEventListener('click', () => {
+    for (let i = 0; i < 10; i++) {
+      const ml = maxLevel(i);
+      let bought = true;
+      while (bought) {
+        bought = false;
+        if (gs.wheels[i].level >= ml) break;
+        if (gs.score.gte(upgradeCost(i))) { buyUpgrade(i); bought = true; }
+      }
+    }
+    window._uiFrame = 0; updateUpgradeUI();
+  });
+  document.getElementById('mob-asc-btn').addEventListener('click', () => {
+    for (let i = 0; i < 10; i++) {
+      if (gs.wheels[i].level >= maxLevel(i)) ascendWheel(i);
+    }
+  });
+
+  // Animate mobile logo (same as desktop but separate canvas)
+  const logoMobile = document.getElementById('logo-canvas-mobile');
+  if (logoMobile) {
+    let mAngle = 0;
+    function animateLogoMobile() {
+      const ctx = logoMobile.getContext('2d');
+      mAngle += 0.02;
+      ctx.clearRect(0,0,36,36);
+      const cx=18, cy=18, r=14;
+      for (let i=0; i<10; i++) {
+        const cfg = WHEEL_CONFIG[i];
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, (i/10)*Math.PI*2+mAngle, ((i+0.9)/10)*Math.PI*2+mAngle);
+        ctx.strokeStyle = cfg.color;
+        ctx.lineWidth = 5;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(cx,cy,3,0,Math.PI*2);
+      ctx.fillStyle='#fff';
+      ctx.fill();
+      requestAnimationFrame(animateLogoMobile);
+    }
+    animateLogoMobile();
+  }
+
+  // ---- EVENT DELEGATION ----
+  // Using document to ensure clicks are always caught regardless of DOM rebuilds
+  document.addEventListener('click', function(e) {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    if (btn.disabled || btn.hasAttribute('disabled')) return;
+    const action = btn.dataset.action;
+    const idx = parseInt(btn.dataset.idx, 10);
+    if (isNaN(idx)) return;
+    if (action === 'buy') buyUpgrade(idx);
+    else if (action === 'ascend') ascendWheel(idx);
+  });
+
+  // Speed buttons
+  document.querySelectorAll('.speed-btn[data-speed]').forEach(btn => {
+    btn.addEventListener('click', function() {
+      setSpeed(parseInt(this.dataset.speed, 10));
+    });
+  });
+
+  const volSlider = document.getElementById('vol-slider');
+  if (volSlider) {
+    volSlider.addEventListener('input', function() {
+      const pct = this.value + '%';
+      this.style.background = `linear-gradient(to right, #44ff44 0%, #44ff44 ${pct}, #555 ${pct}, #555 100%)`;
+    });
+  }
+
+  const ocpCheckbox = document.getElementById('ocp-checkbox');
+  if (ocpCheckbox) {
+    ocpCheckbox.addEventListener('click', function() {
+      gs.oneClickPrestige = !gs.oneClickPrestige;
+      this.textContent = gs.oneClickPrestige ? '✓' : '';
+    });
+  }
+
+  // FIX 17: prestige-btn listener moved here - was previously attached before DOM was fully ready
+  const prestigeBtn = document.getElementById('prestige-btn');
+  if (prestigeBtn) {
+    prestigeBtn.addEventListener('click', () => tryPrestige());
+  }
+
+  // Hotkeys
+  document.addEventListener('keydown', (e) => {
+    // FIX 18: Ignore hotkeys when typing in input fields
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.key === 'b' || e.key === 'B') {
+      // B: kup jedno ulepszenie dla każdego koła na które stać
+      for (let i = 0; i < 10; i++) {
+        const ml = maxLevel(i);
+        if (gs.wheels[i].level < ml) buyUpgrade(i);
+      }
+    }
+    if (e.key === 'm' || e.key === 'M') {
+      // M: kup maksymalnie ile się da dla każdego koła
+      for (let i = 0; i < 10; i++) {
+        const ml = maxLevel(i);
+        let bought = true;
+        while (bought) {
+          bought = false;
+          if (gs.wheels[i].level >= ml) break;
+          const cost = upgradeCost(i);
+          if (gs.score.gte(cost)) {
+            buyUpgrade(i);
+            bought = true;
+          }
+        }
+      }
+      window._uiFrame = 0;
+      updateUpgradeUI();
+    }
+    if (e.key === 'a' || e.key === 'A') {
+      // A: ascenduj wszystkie koła na maksymalnym poziomie
+      for (let i = 0; i < 10; i++) {
+        const ml = maxLevel(i);
+        if (gs.wheels[i].level >= ml) ascendWheel(i);
+      }
+    }
+  });
+
+  // ============================================================
+  // INIT - FIX 19: All init code moved inside DOMContentLoaded
+  // ============================================================
+  init();
+});
+
+function init() {
+  initGS();        // Create gs with Decimal values - Decimal is guaranteed loaded here
+  loadGame();      // Overwrite defaults with saved data if present
+  gs.lastUpdate = Date.now();
+  gs.lastSave = Date.now();
+  animateLogo();
+  updateAll();
+  requestAnimationFrame(gameLoop);
+}
+</script>
+</body>
+</html>
